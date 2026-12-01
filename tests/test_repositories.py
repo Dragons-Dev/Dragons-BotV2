@@ -80,6 +80,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         await settings_repo.update_setting(SettingsEnum.TeamRole, 555, guild_a)  # type: ignore[arg-type]
         setting_a = await settings_repo.get_setting(SettingsEnum.TeamRole, guild_a)  # type: ignore[arg-type]
         self.assertIsNotNone(setting_a)
+        assert setting_a is not None
         self.assertEqual(setting_a.value, 555)
         self.assertEqual(setting_a.guild, 1001)
 
@@ -87,12 +88,14 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         await settings_repo.update_setting(SettingsEnum.TeamRole, 777, guild_a)  # type: ignore[arg-type]
         setting_a_updated = await settings_repo.get_setting(SettingsEnum.TeamRole, guild_a)  # type: ignore[arg-type]
         self.assertIsNotNone(setting_a_updated)
+        assert setting_a_updated is not None
         self.assertEqual(setting_a_updated.value, 777)
 
         # Add second guild setting and test get_all_settings
         await settings_repo.update_setting(SettingsEnum.TeamRole, 888, guild_b)  # type: ignore[arg-type]
         all_settings = await settings_repo.get_all_settings(SettingsEnum.TeamRole)
         self.assertIsNotNone(all_settings)
+        assert all_settings is not None
         self.assertEqual(len(all_settings), 2)
 
         # Delete setting (including non-existing safe no-op)
@@ -110,6 +113,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         await status_repo.create_bot_status(discord.ActivityType.watching, discord.Status.online, "Dragons Server")
         status_single = await status_repo.get_bot_status(None)
         self.assertIsInstance(status_single, BotStatus)
+        assert isinstance(status_single, BotStatus)
         self.assertEqual(status_single.activity_name, "Dragons Server")
         self.assertEqual(status_single.activity_type, int(discord.ActivityType.watching))
         self.assertEqual(status_single.status, str(discord.Status.online))
@@ -123,6 +127,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         )
         edited = await status_repo.get_bot_status(status_single.id)
         self.assertIsInstance(edited, BotStatus)
+        assert isinstance(edited, BotStatus)
         self.assertEqual(edited.activity_type, int(discord.ActivityType.playing))
         self.assertEqual(edited.status, str(discord.Status.online))
         self.assertEqual(edited.activity_name, "Dragons Server")
@@ -136,6 +141,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         )
         edited_2 = await status_repo.get_bot_status(status_single.id)
         self.assertIsInstance(edited_2, BotStatus)
+        assert isinstance(edited_2, BotStatus)
         self.assertEqual(edited_2.activity_type, int(discord.ActivityType.playing))
         self.assertEqual(edited_2.status, str(discord.Status.dnd))
         self.assertEqual(edited_2.activity_name, "Maintenance")
@@ -144,6 +150,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         await status_repo.create_bot_status(discord.ActivityType.listening, discord.Status.idle, "Music")
         all_statuses = await status_repo.get_bot_status(None)
         self.assertIsInstance(all_statuses, list)
+        assert isinstance(all_statuses, list)
         self.assertEqual(len(all_statuses), 2)
 
         # Delete statuses & verify safe handling of missing id
@@ -151,6 +158,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         await status_repo.delete_bot_status(99999)
         remaining = await status_repo.get_bot_status(None)
         self.assertIsInstance(remaining, BotStatus)
+        assert isinstance(remaining, BotStatus)
         self.assertEqual(remaining.activity_name, "Music")
 
     async def test_join2create_repository(self):
@@ -169,6 +177,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         # Create
         created = await join2create_repo.create(channel, owner_1, derived)  # type: ignore[arg-type]
         self.assertIsNotNone(created)
+        assert created is not None
         self.assertEqual(created.channel, 2001)
         self.assertEqual(created.owner_id, 3001)
         self.assertEqual(created.derived_channel, 2000)
@@ -176,12 +185,14 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         # Get
         fetched = await join2create_repo.get(channel)  # type: ignore[arg-type]
         self.assertIsNotNone(fetched)
+        assert fetched is not None
         self.assertEqual(fetched.owner_id, 3001)
 
         # Update owner
         await join2create_repo.update(channel, owner_2)  # type: ignore[arg-type]
         updated = await join2create_repo.get(channel)  # type: ignore[arg-type]
         self.assertIsNotNone(updated)
+        assert updated is not None
         self.assertEqual(updated.owner_id, 3002)
 
         # Delete
@@ -222,6 +233,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         # Retrieve by case_id
         inf_by_case = await infractions_repo.get_infraction(case_a1, None)
         self.assertIsInstance(inf_by_case, Infractions)
+        assert isinstance(inf_by_case, Infractions)
         self.assertEqual(inf_by_case.reason, "Spamming")
         self.assertEqual(inf_by_case.guild, 6001)
 
@@ -231,6 +243,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         # Querying for user in guild A returns the infraction
         inf_guild_a = await infractions_repo.get_infraction(None, user, guild_a)  # type: ignore[arg-type]
         self.assertIsInstance(inf_guild_a, Infractions)
+        assert isinstance(inf_guild_a, Infractions)
         self.assertEqual(inf_guild_a.case_id, case_a1)
 
         # Create a second infraction in guild A and one in guild B
@@ -239,10 +252,12 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
 
         infs_a = await infractions_repo.get_infraction(None, user, guild_a)  # type: ignore[arg-type]
         self.assertIsInstance(infs_a, list)
+        assert isinstance(infs_a, list)
         self.assertEqual({i.case_id for i in infs_a}, {case_a1, case_a2})
 
         inf_b = await infractions_repo.get_infraction(None, user, guild_b)  # type: ignore[arg-type]
         self.assertIsInstance(inf_b, Infractions)
+        assert isinstance(inf_b, Infractions)
         self.assertEqual(inf_b.case_id, case_b1)
 
     async def test_modmail_repository(self):
@@ -339,9 +354,8 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
 
         await user_stats_repo.delete_user_stats(user, StatTypeEnum.MessagesSent, guild)  # type: ignore[arg-type]
         self.assertEqual(await user_stats_repo.get_user_stat_total(user, StatTypeEnum.MessagesSent, guild), 0)  # type: ignore[arg-type]
-        self.assertEqual(
-            len(await user_stats_repo.get_user_stat_days(user, StatTypeEnum.MessagesSent, guild, days_back=5)), 0
-        )  # type: ignore[arg-type]
+        remaining_days = await user_stats_repo.get_user_stat_days(user, StatTypeEnum.MessagesSent, guild, days_back=5)  # type: ignore[arg-type]
+        self.assertEqual(len(remaining_days), 0)
 
     async def test_event_repository(self):
         event_repo = EventRepository(self.session_maker)
@@ -389,6 +403,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         # Verify get_confirmation_for_event_and_user
         conf_1 = await event_repo.get_confirmation_for_event_and_user(event_id=event_id, guest=guest_1.id)
         self.assertIsNotNone(conf_1)
+        assert conf_1 is not None
         self.assertTrue(conf_1.confirmation)
         self.assertEqual(conf_1.reminders, [0, 60, 600])
         self.assertIsNone(await event_repo.get_confirmation_for_event_and_user(event_id=event_id, guest=9999))
@@ -405,6 +420,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         # Verify get_event_by_id & get_events
         fetched_event = await event_repo.get_event_by_id(event_id)
         self.assertIsNotNone(fetched_event)
+        assert fetched_event is not None
         self.assertEqual(fetched_event.name, "Dragon Raid")
         self.assertEqual(fetched_event.invites, [1101])
 
@@ -417,6 +433,7 @@ class TestRepositories(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await event_repo.update_event(id="non-existent-id", name="Nope"))
         updated_event = await event_repo.get_event_by_id(event_id)
         self.assertIsNotNone(updated_event)
+        assert updated_event is not None
         self.assertEqual(updated_event.name, "Mythic Dragon Raid")
         self.assertEqual(updated_event.mode, "CLOSED")
 

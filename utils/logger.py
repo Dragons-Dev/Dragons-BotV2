@@ -1,5 +1,4 @@
 import logging
-import os
 from datetime import datetime as dt
 from pathlib import Path
 
@@ -8,8 +7,9 @@ from colorama import Fore, Style
 from config import log_level
 
 FMT = "{levelname[0]} | [{asctime}] | [{name}] | [{module}:{lineno}] | {message}"
+DATE_FMT = "%Y-%m-%d %H:%M:%S"
 
-FORMATS = {
+FORMATS: dict[int, str] = {
     logging.DEBUG: (
         Fore.WHITE
         + Style.BRIGHT
@@ -103,41 +103,89 @@ FORMATS = {
     ),
 }
 
+_LEVEL_FORMATTERS: dict[int, logging.Formatter] = {
+    level: logging.Formatter(fmt, style="{", datefmt=DATE_FMT) for level, fmt in FORMATS.items()
+}
+_DEFAULT_FORMATTER = logging.Formatter(FMT, style="{", datefmt=DATE_FMT)
+
+_SHARED_FILE_HANDLERS: dict[Path, logging.FileHandler] = {}
+_CONSOLE_HANDLER: logging.StreamHandler | None = None
+
 
 class CustomFormatter(logging.Formatter):
-    """A custom formatter for the console logger"""
+    """A custom formatter for the console logger with cached per-level formatters."""
 
-    def format(self, record):
-        log_fmt = FORMATS[record.levelno]
-        formatter = logging.Formatter(log_fmt, style="{", datefmt="%Y-%m-%d %H:%M:%S")
+    def format(self, record: logging.LogRecord) -> str:
+        formatter = _LEVEL_FORMATTERS.get(record.levelno, _DEFAULT_FORMATTER)
         return formatter.format(record)
 
 
-def rem_log():
-    if not Path("logs").exists():
-        os.mkdir("logs")
-    while len(os.listdir("logs")) > 7:
-        for file in os.listdir("logs"):
-            os.remove("logs/" + file)
-            break
+def rem_log(active_log_file: Path | str | None = None, log_dir: Path | str = "logs", max_files: int = 7) -> None:
+    """Remove oldest log files in `log_dir` when more than `max_files` exist, preserving `active_log_file`."""
+    log_path = Path(log_dir)
+    log_path.mkdir(parents=True, exist_ok=True)
+    all_files = [p for p in log_path.iterdir() if p.is_file()]
+    if len(all_files) <= max_files:
+        return
+
+    active_resolved = Path(active_log_file).resolve() if active_log_file is not None else None
+    removable = [p for p in all_files if active_resolved is None or p.resolve() != active_resolved]
+    removable.sort(key=lambda p: (p.stat().st_mtime, p.name))
+
+    to_remove = len(all_files) - max_files
+    for file_path in removable[:to_remove]:
+        try:
+            file_path.unlink()
+        except OSError:
+            pass
+
+
+def _get_shared_file_handler(log_file: Path) -> logging.FileHandler:
+    resolved = log_file.resolve()
+    handler = _SHARED_FILE_HANDLERS.get(resolved)
+    if handler is not None:
+        return handler
+
+    rem_log(active_log_file=log_file, log_dir=log_file.parent)
+    handler = logging.FileHandler(log_file, mode="a", encoding="utf-8")
+    handler.setLevel(logging.DEBUG)
+    handler.setFormatter(logging.Formatter(FMT, style="{", datefmt=DATE_FMT))
+    _SHARED_FILE_HANDLERS[resolved] = handler
+    return handler
+
+
+def _get_shared_console_handler() -> logging.StreamHandler:
+    global _CONSOLE_HANDLER
+    if _CONSOLE_HANDLER is None:
+        _CONSOLE_HANDLER = logging.StreamHandler()
+        _CONSOLE_HANDLER.setLevel(log_level)
+        _CONSOLE_HANDLER.setFormatter(CustomFormatter())
+    return _CONSOLE_HANDLER
+
+
+def close_shared_file_handlers() -> None:
+    """Close and clear all cached shared file handlers."""
+    for handler in list(_SHARED_FILE_HANDLERS.values()):
+        try:
+            handler.close()
+        except Exception:
+            pass
+    _SHARED_FILE_HANDLERS.clear()
 
 
 class CustomLogger(logging.Logger):
-    """A custom file and console logger"""
+    """A custom file and console logger sharing a single UTF-8 FileHandler per log file."""
 
-    def __init__(self, name, start_stamp: dt):
-        rem_log()
-        self.name = name
-        super().__init__(name=self.name)
+    def __init__(self, name: str, start_stamp: dt, *, log_dir: Path | str = "logs"):
+        super().__init__(name=name)
         self.start_stamp = start_stamp
-        file_handler = logging.FileHandler(f"logs/{self.start_stamp.strftime('%Y-%m-%d_%H+%M')}.log", "a")
-        file_handler.setLevel(logging.DEBUG)
-        file_handler.setFormatter(logging.Formatter(FMT, style="{", datefmt="%Y-%m-%d %H:%M:%S"))
-        self.addHandler(file_handler)
-        console_handler = logging.StreamHandler()
-        console_handler.setLevel(log_level)
-        console_handler.setFormatter(CustomFormatter())
-        self.addHandler(console_handler)
+        log_file = Path(log_dir) / f"{self.start_stamp.strftime('%Y-%m-%d_%H+%M')}.log"
+        file_handler = _get_shared_file_handler(log_file)
+        if file_handler not in self.handlers:
+            self.addHandler(file_handler)
+        console_handler = _get_shared_console_handler()
+        if console_handler not in self.handlers:
+            self.addHandler(console_handler)
 
 
 if __name__ == "__main__":
@@ -147,4 +195,4 @@ if __name__ == "__main__":
     log.warning("Warning")
     log.error("Error")
     log.critical("Critical")
-    rem_log()
+    close_shared_file_handlers()

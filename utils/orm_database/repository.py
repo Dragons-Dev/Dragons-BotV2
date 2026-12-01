@@ -22,7 +22,7 @@ class BaseRepository:
         return self._session_maker
 
     @asynccontextmanager
-    async def session(self) -> AsyncGenerator[AsyncSession, None]:
+    async def session(self) -> AsyncGenerator[AsyncSession]:
         """Provides a transactional asynchronous database session."""
         async with self._session_maker() as session:
             async with session.begin():
@@ -36,19 +36,14 @@ class SettingsRepository(BaseRepository):
         async with self.session() as session:
             query = select(Settings).where(Settings.setting == setting.value, Settings.guild == guild.id)
             response = await session.execute(query)
-            result = response.scalars().first()
-        if not result:
-            return None
-        return result
+            return response.scalars().first()
 
     async def get_all_settings(self, setting: SettingsEnum) -> Sequence[Settings] | None:
         async with self.session() as session:
             query = select(Settings).where(Settings.setting == setting.value)
             response = await session.execute(query)
             results = response.scalars().fetchall()
-        if not results:
-            return None
-        return results
+        return results or None
 
     async def update_setting(self, setting: SettingsEnum, value: int, guild: discord.Guild) -> None:
         """
@@ -79,5 +74,5 @@ class SettingsRepository(BaseRepository):
             query = select(Settings).where(Settings.setting == setting.value, Settings.guild == guild.id)
             db_setting = (await session.execute(query)).scalar_one_or_none()
             if db_setting is None:
-                return None
+                return
             await session.delete(db_setting)

@@ -1,4 +1,5 @@
 from enum import Enum
+import warnings
 
 
 class SettingsEnum(Enum):
@@ -28,9 +29,6 @@ class InfractionsEnum(Enum):
     Warn = "Warn"
 
 
-ModerationEnum = InfractionsEnum
-
-
 class StatTypeEnum(Enum):
     MessagesSent = "MessagesSent"
     CommandsUsed = "CommandsUsed"
@@ -40,3 +38,14 @@ class StatTypeEnum(Enum):
 class WebhookType(Enum):
     Tagesschau = "Tagesschau"
     Modmail = "Modmail"
+
+
+def __getattr__(name: str) -> type[InfractionsEnum]:
+    if name == "ModerationEnum":
+        warnings.warn(
+            "ModerationEnum is deprecated; use InfractionsEnum instead.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return InfractionsEnum
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

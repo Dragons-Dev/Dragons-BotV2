@@ -3,9 +3,12 @@ services:
     image: ghcr.io/dragons-dev/dragons-botv2:latest
     container_name: dragons_bot
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
 
     env_file:
       - .env
 
     volumes:
       - ./data:/home/container/data
+      - ./logs:/home/container/logs

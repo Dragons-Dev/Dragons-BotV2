@@ -1,0 +1,33 @@
+# Secrets & local environment
+.env
+.env.*
+!.env.example
+
+# Git & VCS
+.git
+.gitignore
+.gitattributes
+
+# Virtual environments & caches
+.venv
+venv
+env
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Runtime data & logs (mounted via volumes)
+data/
+logs/
+
+# Tests & editor/agent metadata
+tests/
+.idea/
+.vscode/
+.pre-commit-config.yaml
+GEMINI.md

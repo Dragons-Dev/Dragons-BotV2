@@ -1,6 +1,6 @@
+from datetime import UTC, datetime
 import importlib
 import pkgutil
-from datetime import datetime
 from pathlib import Path
 from types import ModuleType
 
@@ -8,7 +8,7 @@ from sqlalchemy import insert, select
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from utils.logger import CustomLogger
-from utils.orm_database.models import MigrationHistory
+from utils.orm_database.models import Base, MigrationHistory
 from utils.utils import VersionInfo
 
 __all__ = ["run_migrations"]
@@ -43,7 +43,8 @@ async def run_migrations(engine: AsyncEngine, boot: datetime, bot_version: Versi
     """
     logger = CustomLogger("migrations", boot)
     async with engine.begin() as conn:
-        await conn.run_sync(MigrationHistory.__table__.create, checkfirst=True)
+        history_table = Base.metadata.tables[MigrationHistory.__tablename__]
+        await conn.run_sync(lambda sync_conn: Base.metadata.create_all(sync_conn, tables=[history_table]))
         result = await conn.execute(select(MigrationHistory.script_name))
         applied = set(result.scalars().all())
 
@@ -55,7 +56,7 @@ async def run_migrations(engine: AsyncEngine, boot: datetime, bot_version: Versi
                 insert(MigrationHistory).values(
                     script_name=script_name,
                     version=str(target_version),
-                    applied_at=datetime.now(),
+                    applied_at=datetime.now(UTC).replace(tzinfo=None),
                 )
             )
             logger.info(f"Successfully applied migration '{script_name}'.")

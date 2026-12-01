@@ -1,128 +1,63 @@
+import functools
+import logging
+import re
+
+logger = logging.getLogger(__name__)
+
+_VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)(?:\.(\d+))?(.*)$")
+
+
+@functools.total_ordering
 class VersionInfo:
-    def __init__(self, mayor: int, minor: int, patch: int, release_level: str):
-        self.mayor = mayor
+    def __init__(self, major: int, minor: int, patch: int, release_level: str = ""):
+        self.major = major
         self.minor = minor
         self.patch = patch
         self.release_level = release_level
 
-    def __str__(self) -> str:
-        return f"{self.mayor}.{self.minor}.{self.patch}{self.release_level}"
+    @property
+    def mayor(self) -> int:
+        """Deprecated alias for `major`, kept for backwards compatibility."""
+        return self.major
 
-    def __hash__(self):
-        return hash(str(self))
+    def _sort_key(self) -> tuple[int, int, int, int, str]:
+        # Final releases (empty release_level) sort higher than prereleases (e.g., 3.2.0rc1 < 3.2.0)
+        is_final = 1 if self.release_level == "" else 0
+        return (self.major, self.minor, self.patch, is_final, self.release_level)
+
+    def __str__(self) -> str:
+        return f"{self.major}.{self.minor}.{self.patch}{self.release_level}"
+
+    def __repr__(self) -> str:
+        return f"VersionInfo(major={self.major}, minor={self.minor}, patch={self.patch}, release_level={self.release_level!r})"
+
+    def __hash__(self) -> int:
+        return hash(self._sort_key())
 
     def __eq__(self, other: object) -> bool:
         if not isinstance(other, VersionInfo):
             return NotImplemented
-        return (
-            self.mayor == other.mayor
-            and self.minor == other.minor
-            and self.patch == other.patch
-            and self.release_level == other.release_level
-        )
+        return self._sort_key() == other._sort_key()
 
-    def __ne__(self, other: object) -> bool:
+    def __lt__(self, other: object) -> bool:
         if not isinstance(other, VersionInfo):
             return NotImplemented
-        return not self == other
-
-    def __lt__(self, other: "VersionInfo") -> bool:
-        if self.mayor < other.mayor:
-            return True
-        elif self.mayor == other.mayor:
-            if self.minor < other.minor:
-                return True
-            elif self.minor == other.minor:
-                if self.patch < other.patch:
-                    return True
-                elif self.patch == other.patch:
-                    # How compare release level??????????
-                    return False
-                else:
-                    return False
-            else:
-                return False
-        else:
-            return False
-
-    def __le__(self, other: "VersionInfo") -> bool:
-        if self.mayor < other.mayor:
-            return True
-        elif self.mayor == other.mayor:
-            if self.minor < other.minor:
-                return True
-            elif self.minor == other.minor:
-                if self.patch < other.patch:
-                    return True
-                elif self.patch == other.patch:
-                    return True
-                else:
-                    return False
-            else:
-                return False
-        else:
-            return False
-
-    def __gt__(self, other: "VersionInfo") -> bool:
-        if self.mayor > other.mayor:
-            return True
-        elif self.mayor == other.mayor:
-            if self.minor > other.minor:
-                return True
-            elif self.minor == other.minor:
-                if self.patch > other.patch:
-                    return True
-                elif self.patch == other.patch:
-                    # How compare release level??????????
-                    return False
-                else:
-                    return False
-            else:
-                return False
-        else:
-            return False
-
-    def __ge__(self, other: "VersionInfo") -> bool:
-        if self.mayor > other.mayor:
-            return True
-        elif self.mayor == other.mayor:
-            if self.minor > other.minor:
-                return True
-            elif self.minor == other.minor:
-                if self.patch > other.patch:
-                    return True
-                elif self.patch == other.patch:
-                    return True
-                else:
-                    return False
-            else:
-                return False
-        else:
-            return False
+        return self._sort_key() < other._sort_key()
 
     @classmethod
     def from_str(cls, other: str) -> "VersionInfo":
-        try:
-            mayor, minor, patch_release = other.lower().strip().split(".")
-            patch = ""
-            for char in patch_release:
-                if char.isnumeric():
-                    patch += char
-                else:
-                    break
-            if mayor.startswith("v"):
-                mayor = mayor[1:]
-            if patch == "":
-                patch = "0"
-            return VersionInfo(int(mayor), int(minor), int(patch), patch_release.replace(patch, "", 1).strip())
-        except Exception as e:
-            print(e)
-            return VersionInfo(-1, -1, -1, "")
+        match = _VERSION_RE.match(other.strip().lower())
+        if not match:
+            logger.warning("Failed to parse VersionInfo from string: %r", other)
+            return cls(-1, -1, -1, "")
+        major_s, minor_s, patch_s, release_level = match.groups()
+        patch = int(patch_s) if patch_s is not None else 0
+        return cls(int(major_s), int(minor_s), patch, release_level.strip())
 
 
 def sec_to_readable(time: int | float) -> str:
     """
-    Takes a time in seconds as float.
+    Takes a time in seconds as int or float.
     Args:
         time: the time in seconds
 

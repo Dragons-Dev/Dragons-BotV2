@@ -1,15 +1,15 @@
-from datetime import datetime
+import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
-import aiohttp
 from discord.ext import commands, ipc
 from pycord.multicog import Bot as MulticogBot
 
 from config import IPC_SECRET
 
 from .database import ShortTermStorage
-from .logger import CustomLogger
+from .logger import CustomLogger, close_shared_file_handlers
 from .orm_database import ORMDataBase
 
 if TYPE_CHECKING:
@@ -19,15 +19,14 @@ if TYPE_CHECKING:
 class Bot(
     MulticogBot, commands.Bot
 ):  # subclass of both MulticogBot and commands.Bot to allow slash commands across multiple cogs
-    def __init__(self, version, *args, **kwargs):
+    def __init__(self, version: "VersionInfo", *args: Any, **kwargs: Any):
         super().__init__(*args, **kwargs)
         self.version: VersionInfo = version
-        self.api: aiohttp.ClientSession = None  # type: ignore
-        self.boot_time = datetime.now()
+        self.boot_time: datetime = datetime.now(UTC)
         self.db: ORMDataBase = ORMDataBase()
         self.sts: ShortTermStorage = ShortTermStorage(path="data/sts.sqlite")
         self._db_initialized: bool = False
-        self.ipc = ipc.Server(self, secret_key=IPC_SECRET)
+        self.ipc: ipc.Server | None = ipc.Server(self, secret_key=IPC_SECRET) if IPC_SECRET else None
         self.logger = CustomLogger(name="core", start_stamp=self.boot_time)
         self._app_emojis: dict[str, str] = {}
 
@@ -57,7 +56,8 @@ class Bot(
                 self.logger.warning(f"Application emoji asset not found at '{path}'.")
                 return None
 
-            created_emoji = await self.create_emoji(name=name, image=path.read_bytes())
+            image_bytes = await asyncio.to_thread(path.read_bytes)
+            created_emoji = await self.create_emoji(name=name, image=image_bytes)
             self._app_emojis[name] = str(created_emoji)
             self.logger.info(f"Created application emoji '{name}': {self._app_emojis[name]}")
             return self._app_emojis[name]
@@ -77,3 +77,15 @@ class Bot(
     async def start(self, token: str, *, reconnect: bool = True) -> None:
         await self.setup_databases()
         await super().start(token, reconnect=reconnect)
+
+    async def close(self) -> None:
+        try:
+            await self.sts.close()
+        except Exception as e:
+            self.logger.warning(f"Error closing ShortTermStorage: {e}")
+        try:
+            await self.db.close()
+        except Exception as e:
+            self.logger.warning(f"Error closing ORMDataBase: {e}")
+        close_shared_file_handlers()
+        await super().close()

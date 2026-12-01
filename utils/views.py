@@ -1,11 +1,12 @@
-from datetime import datetime
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
+from typing import Any
 
 import discord
 
 
 class ButtonInfo(discord.ui.View):
-    def __init__(self, text):
+    def __init__(self, text: str):
         if len(text) > 80:
             raise discord.ValidationError("Buttons text is limited to 80 characters")
         self.text = text
@@ -15,11 +16,18 @@ class ButtonInfo(discord.ui.View):
 
 
 class ButtonConfirm(discord.ui.View):
-    def __init__(self, cancel_title: str):
+    def __init__(self, cancel_title: str, author: discord.User | discord.Member | None = None):
         super().__init__(timeout=120, disable_on_timeout=True)
         self.value: bool | None = None
         self.cancel_title: str = cancel_title
+        self.author: discord.User | discord.Member | None = author
         self.original_msg: discord.Interaction | None = None
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.author is not None and (interaction.user is None or interaction.user.id != self.author.id):
+            await interaction.response.send_message("You cannot interact with this confirmation.", ephemeral=True)
+            return False
+        return True
 
     @discord.ui.button(label="Confirm", style=discord.ButtonStyle.green)
     async def confirm_callback(self, button: discord.ui.Button, interaction: discord.Interaction):
@@ -27,19 +35,21 @@ class ButtonConfirm(discord.ui.View):
         self.value = True
         self.disable_all_items()
         button.style = discord.ButtonStyle.blurple
-        await self.original_msg.edit(view=self)  # type: ignore
+        if self.original_msg is not None:
+            await self.original_msg.edit(view=self)
         self.stop()
 
     @discord.ui.button(label="Cancel", style=discord.ButtonStyle.red)
     async def cancel_callback(self, button: discord.ui.Button, interaction: discord.Interaction):
         await interaction.response.send_message(
-            embed=discord.Embed(title=self.cancel_title, color=discord.Color.red(), timestamp=datetime.now()),
+            embed=discord.Embed(title=self.cancel_title, color=discord.Color.red(), timestamp=datetime.now(UTC)),
             ephemeral=True,
         )
         self.value = False
         self.disable_all_items()
         button.style = discord.ButtonStyle.blurple
-        await self.original_msg.edit(view=self)  # type: ignore
+        if self.original_msg is not None:
+            await self.original_msg.edit(view=self)
         self.stop()
 
 
@@ -61,19 +71,20 @@ class PaginationButton(discord.ui.Button):
         self.new_page = new_page
 
     async def callback(self, interaction: discord.Interaction):
-        view: ContainerPaginator = self.view  # type: ignore
+        view: ContainerPaginator = self.view  # type: ignore[assignment]
         view.set_page(self.new_page)
         await interaction.response.edit_message(view=view.update_view())
 
 
 class PageSelectModal(discord.ui.Modal):
-    def __init__(self, trigger_view):
+    def __init__(self, trigger_view: "ContainerPaginator"):
         """
-        This modal is triggered by the "Page X/Y" button in the ContainerPaginator. It allows the user to input a page number to jump to.
-        :param trigger_view: The ContainerPaginator that triggered this modal. We need a reference to it to change the page and update the view after the user submits the modal.
+        This modal is triggered by the "Page X/Y" button in the ContainerPaginator.
+        It allows the user to input a page number to jump to.
+        :param trigger_view: The ContainerPaginator that triggered this modal.
         """
         super().__init__(title="Go to page")
-        self.trigger_view: ContainerPaginator = trigger_view  # Store the original view
+        self.trigger_view: ContainerPaginator = trigger_view
         self.total_pages = len(trigger_view.pages)
 
         self.page_input = discord.ui.InputText(
@@ -82,103 +93,100 @@ class PageSelectModal(discord.ui.Modal):
         self.add_item(self.page_input)
 
     async def callback(self, interaction: discord.Interaction):
-        try:
-            page_number = int(self.page_input.value)
-            if 1 <= page_number <= self.total_pages:
-                # trigger the site update
-                self.trigger_view.set_page(page_number - 1)
-
-                # update the paginator
-                self.trigger_view.update_view()
-
-                # edit the original view with the updated view
-                await interaction.response.edit_message(view=self.trigger_view)
-            else:
-                await interaction.response.send_message(
-                    f"Please input a number between 1 and {self.total_pages}.", ephemeral=True
-                )
-        except ValueError:
+        raw_value = self.page_input.value
+        if raw_value is None:
             await interaction.response.send_message("Please input a valid number.", ephemeral=True)
+            return
+        try:
+            page_number = int(raw_value)
+        except (ValueError, TypeError):
+            await interaction.response.send_message("Please input a valid number.", ephemeral=True)
+            return
+
+        if 1 <= page_number <= self.total_pages:
+            self.trigger_view.set_page(page_number - 1)
+            self.trigger_view.update_view()
+            await interaction.response.edit_message(view=self.trigger_view)
+        else:
+            await interaction.response.send_message(
+                f"Please input a number between 1 and {self.total_pages}.", ephemeral=True
+            )
 
 
 class PageSelectButton(discord.ui.Button):
     def __init__(self, label: str):
         """
         A button that opens a PageSelectModal when clicked, allowing the user to input a page number to jump to.
-        :param label: The buttons label, usually something like "Page X/Y". The actual page changing logic happens in the PageSelectModal's callback, this button just opens the modal.
+        :param label: The buttons label, usually something like "Page X/Y".
         """
         super().__init__(label=label, style=discord.ButtonStyle.green)
 
     async def callback(self, interaction: discord.Interaction):
-        view: ContainerPaginator = self.view  # type: ignore
+        view: ContainerPaginator = self.view  # type: ignore[assignment]
         await interaction.response.send_modal(PageSelectModal(trigger_view=view))
 
 
 class ContainerPaginator(discord.ui.DesignerView):
-    def __init__(self, author: discord.User | None = None, *, pages: list[discord.ui.Container] | None = None):
+    def __init__(
+        self,
+        author: discord.User | discord.Member | None = None,
+        *,
+        pages: list[discord.ui.Container] | None = None,
+    ):
         """
-        A view that can hold multiple Containers and display them one at a time with pagination buttons to switch between them.
+        A view that can hold multiple Containers and display them one at a time with pagination buttons.
         :param author: the user who can interact with this paginator. If None, anyone can interact with it.
-        :param pages: the pages this paginator should start with. You can also add pages later with the add_page method. Each page is a Container.
+        :param pages: the pages this paginator should start with. Each page is a Container.
         """
         super().__init__(timeout=120, disable_on_timeout=True)
-        self.author = author
+        self.author: discord.User | discord.Member | None = author
         self.current_page = 0
+        self.pages: list[discord.ui.Container] = []
         if pages:
-            for index, page in enumerate(pages):
-                total_components = 0
-                for item in page.walk_items():
-                    if item.type is discord.ComponentType.action_row:
-                        item: discord.ui.ActionRow
-                        total_components += len(item.children)
-                    elif item.type is discord.ComponentType.section:
-                        item: discord.ui.Section
-                        total_components += len(item.items)
-                    elif item.type is discord.ComponentType.media_gallery:
-                        item: discord.ui.MediaGallery
-                        total_components += len(item.items)
-                    else:
-                        total_components += 1
-                if total_components + 6 > 40:  # Reserve 6 components for actionrow + pagination buttons
-                    raise ValueError(f"Page {index + 1} has too many components ({total_components}) limit is 40!")
-        self.pages: list[discord.ui.Container] = pages or []
+            for page in pages:
+                self.add_page(page)
 
-    def add_page(self, container: discord.ui.Container):
-        """
-        add a page to this paginator. Each page is a Container.
-        :param container: ``discord.ui.Container`` to append to this paginator
-        :return: None
-        """
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if self.author is not None and (interaction.user is None or interaction.user.id != self.author.id):
+            await interaction.response.send_message("You cannot interact with this paginator.", ephemeral=True)
+            return False
+        return True
+
+    @staticmethod
+    def _count_components(container: discord.ui.Container) -> int:
         total_components = 0
         for item in container.walk_items():
-            if item.type is discord.ComponentType.action_row:
-                item: discord.ui.ActionRow
+            if isinstance(item, discord.ui.ActionRow):
                 total_components += len(item.children)
-            elif item.type is discord.ComponentType.section:
-                item: discord.ui.Section
-                total_components += len(item.items)
-            elif item.type is discord.ComponentType.media_gallery:
-                item: discord.ui.MediaGallery
+            elif isinstance(item, (discord.ui.Section, discord.ui.MediaGallery)):
                 total_components += len(item.items)
             else:
                 total_components += 1
+        return total_components
+
+    def add_page(self, container: discord.ui.Container) -> None:
+        """
+        Add a page to this paginator. Each page is a Container.
+        :param container: ``discord.ui.Container`` to append to this paginator
+        """
+        total_components = self._count_components(container)
         if total_components + 6 > 40:  # Reserve 6 components for actionrow + pagination buttons
             raise ValueError(f"{container} has too many components ({total_components}) limit is 40!")
         self.pages.append(container)
 
-    def set_page(self, page: int):
+    def set_page(self, page: int) -> None:
         """
-        set the current page of this paginator. This does not update the view, you need to call update_view after this to see the changes.
-        :param page: the page in range len(pages) you want to switch to
-        :return: None
+        Set the current page of this paginator. Call update_view after this to see the changes.
+        :param page: the page index in range len(pages) you want to switch to
         """
+        if not self.pages:
+            raise IndexError("Cannot set page on an empty ContainerPaginator.")
+        if not 0 <= page < len(self.pages):
+            raise IndexError(f"Page index {page} out of range (0..{len(self.pages) - 1}).")
         self.current_page = page
 
-    def _add_pagination_buttons(self):
-        """
-        add pagination buttons to the view. This should be called in the update_view method after adding the current page's container to the view, so that the buttons are always at the bottom.
-        :return: None
-        """
+    def _add_pagination_buttons(self) -> None:
+        """Add pagination buttons to the view below the current page's container."""
         if len(self.pages) > 1:
             first = PaginationButton("First", new_page=0, discord_id=100, disabled=(self.current_page == 0))
             prev = PaginationButton(
@@ -197,14 +205,18 @@ class ContainerPaginator(discord.ui.DesignerView):
                 discord_id=103,
                 disabled=(self.current_page == len(self.pages) - 1),
             )
-            action_row = discord.ui.ActionRow(first, prev, page_select, next_, last)
+            action_row: discord.ui.ActionRow[Any] = discord.ui.ActionRow(first, prev, page_select, next_, last)
             self.add_item(action_row)
 
-    def update_view(self):
+    def update_view(self) -> "ContainerPaginator":
         """
-        clear the view and add the current page's container and pagination buttons again. This should be called whenever you change the page or add/remove pages to update the view accordingly.
-        :return: the updated view itself, so you can directly return it in an interaction response like: ``await interaction.response.edit_message(view=paginator.update_view())``
+        Clear the view and add the current page's container and pagination buttons again.
+        :return: the updated view itself
         """
+        if not self.pages:
+            raise IndexError("Cannot update view on an empty ContainerPaginator.")
+        if not 0 <= self.current_page < len(self.pages):
+            self.current_page = max(0, min(self.current_page, len(self.pages) - 1))
         self.clear_items()
         self.add_item(self.pages[self.current_page])
         self._add_pagination_buttons()
@@ -216,22 +228,18 @@ class CallbackButton(discord.ui.Button):
         self,
         *,
         style: discord.ButtonStyle = discord.ButtonStyle.secondary,
-        label=None,
-        disabled=False,
-        custom_id=None,
-        url=None,
-        emoji=None,
-        sku_id=None,
-        row=None,
-        id=None,
-        callback: Callable = None,
+        label: str | None = None,
+        disabled: bool = False,
+        custom_id: str | None = None,
+        url: str | None = None,
+        emoji: str | discord.Emoji | discord.PartialEmoji | None = None,
+        sku_id: int | None = None,
+        row: int | None = None,
+        id: int | None = None,
+        callback: Callable[[discord.Interaction], Awaitable[Any]] | None = None,
     ):
         """
-        callback: Callable - A function that is called when the button is pressed. It must be an async function and take one argument, which is the interaction that triggered the callback.
-        The callback function must be passed as a keyword argument when creating the button, and it will be called with the interaction as its argument when the button is pressed.
-        Example:
-         async def my_callback(interaction: discord.Interaction):
-             await interaction.response.send_message("Button was pressed!")
+        callback: An async callable taking the interaction that triggered the button press.
         """
         super().__init__(
             label=label,
@@ -246,4 +254,7 @@ class CallbackButton(discord.ui.Button):
         )
         if callback is None:
             raise ValueError("callback must be provided for CallbackButton")
-        self.callback = callback
+        self._callback = callback
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._callback(interaction)

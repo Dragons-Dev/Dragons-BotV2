@@ -1,8 +1,8 @@
-from logging import DEBUG, INFO, WARNING, ERROR, CRITICAL
-from zoneinfo import ZoneInfo
-from dotenv import load_dotenv
+from logging import CRITICAL, DEBUG, ERROR, INFO, WARNING
 import os
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from dotenv import load_dotenv
 
 LOG_LEVEL_PARSER = {
     "debug": DEBUG,
@@ -11,6 +11,14 @@ LOG_LEVEL_PARSER = {
     "error": ERROR,
     "critical": CRITICAL,
 }
+
+
+def _load_server_tz(tz_name: str | None) -> ZoneInfo:
+    candidate = (tz_name or "").strip() or "UTC"
+    try:
+        return ZoneInfo(candidate)
+    except (ZoneInfoNotFoundError, ValueError):
+        return ZoneInfo("UTC")
 
 
 load_dotenv(dotenv_path=".env")
@@ -22,8 +30,8 @@ DATABASE_URL = os.getenv("DATABASE_URL", "sqlite+aiosqlite:///data/content.sqlit
 # The database you want to utilize. Check out https://www.sqlalchemy.org/ for more information
 
 GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
-# An api key from Google, this is required in order to scan for harmful urls
-# https://console.cloud.google.com/apis/api/safebrowsing.googleapis.com/metrics?project=mails-366518
+# An API key from Google Cloud (Safe Browsing API), required in order to scan for harmful URLs.
+# https://console.cloud.google.com/apis/library/safebrowsing.googleapis.com
 
 DEBUG_GUILDS: list[int] = []
 # A debug guild. this is an optional value. this increases the time in which the commands show up after updating, but it
@@ -42,4 +50,4 @@ SPOTIFY_CLIENT_ID = os.getenv("SPOTIFY_CLIENT_ID", "")
 SPOTIFY_CLIENT_SECRET = os.getenv("SPOTIFY_CLIENT_SECRET", "")
 # get from https://developer.spotify.com/dashboard/
 
-SERVER_TZ = ZoneInfo(os.getenv("SERVER_TZ", "UTC"))
+SERVER_TZ = _load_server_tz(os.getenv("SERVER_TZ", "UTC"))
