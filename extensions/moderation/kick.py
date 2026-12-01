@@ -2,11 +2,14 @@ import discord
 from discord.ext import commands
 import pycord.multicog as pycog
 
-from extensions.internal.error_handler import error_embed
+from extensions.moderation._helpers import (
+    confirm_moderation_action,
+    send_ephemeral,
+    validate_moderation_target,
+)
 from utils import (
     Bot,
     ButtonConfirm,
-    CommandDisabledError,
     CustomLogger,
     InfractionsEnum,
     is_team,
@@ -14,12 +17,13 @@ from utils import (
 
 
 class Kick(commands.Cog):
-    def __init__(self, client):
+    def __init__(self, client: Bot):
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
 
     @pycog.subcommand("mod")
     @commands.slash_command(name="kick", description="Kicks a given member")
+    @discord.guild_only()
     @is_team()
     @discord.option("member", description="The member you want to kick", input_type=discord.Member, required=True)
     @discord.option("reason", description="The reason for the kick", input_type=str, required=True)
@@ -28,17 +32,19 @@ class Kick(commands.Cog):
         ctx: discord.ApplicationContext,
         member: discord.Member,
         reason: str,
-    ):
-        if member.top_role >= ctx.guild.me.top_role:
-            return await ctx.response.send_message(
-                "I can't kick that member since his top role is higher or even to mine", ephemeral=True
-            )
+    ) -> None:
+        error = validate_moderation_target(ctx, member, "kick")
+        if error is not None:
+            await send_ephemeral(ctx, error)
+            return
 
-        view = ButtonConfirm(cancel_title="Kick cancelled!")
-        msg = await ctx.response.send_message(f"Do you really want to kick {member.mention}", view=view, ephemeral=True)
-        view.original_msg = msg
-        await view.wait()
-        if view.value is None or not view.value:
+        confirmed = await confirm_moderation_action(
+            ctx,
+            prompt=f"Do you really want to kick {member.mention}?",
+            cancel_title="Kick cancelled!",
+            confirm_cls=ButtonConfirm,
+        )
+        if not confirmed:
             return
 
         self.client.dispatch(
@@ -51,26 +57,6 @@ class Kick(commands.Cog):
             ctx=ctx,
         )
 
-    @kick.error
-    async def kick_error_handler(self, ctx: discord.ApplicationContext, exc: discord.DiscordException):
-        if isinstance(exc, discord.ApplicationCommandInvokeError):
-            return await ctx.response.send_message(
-                embed=discord.Embed(
-                    title="Error", description="This user is no member of this guild.", color=discord.Color.brand_red()
-                ),
-                ephemeral=True,
-            )
-        elif isinstance(exc, CommandDisabledError):
-            await ctx.response.send_message(
-                embed=error_embed(
-                    title="Command disabled",
-                    description=f"The command `/{ctx.command.qualified_name}` is disabled in this guild.",
-                ),
-                ephemeral=True,
-            )
-        else:
-            raise exc
 
-
-def setup(client):
+def setup(client: Bot) -> None:
     client.add_cog(Kick(client))

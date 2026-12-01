@@ -1,3 +1,4 @@
+import asyncio
 import re
 from urllib.parse import urlsplit
 
@@ -10,7 +11,9 @@ from config import GOOGLE_API_KEY
 from utils import Bot, CustomLogger, InfractionsEnum
 
 GOOGLE_API_KEY_REGEX = r"AIza[0-9A-Za-z-_]{35}"
-
+SAFEBROWSING_TIMEOUT = aiohttp.ClientTimeout(total=10)
+DEFAULT_CACHE_TTL = 3600
+MAX_EMBED_DESCRIPTION_LENGTH = 4096
 
 THREAT_TYPES = {
     0: "THREAT_TYPE_UNSPECIFIED",
@@ -21,24 +24,37 @@ THREAT_TYPES = {
 }
 
 
+def canonicalize_url(raw_url: str) -> str:
+    """Normalize a URL into a canonical scheme-less form preserving path and query string."""
+    cleaned = raw_url.strip()
+    if not cleaned:
+        return ""
+    if not re.match(r"^https?://", cleaned, re.IGNORECASE):
+        cleaned = f"http://{cleaned}"
+    parts = urlsplit(cleaned)
+    if not parts.hostname:
+        return ""
+    host = parts.hostname.lower()
+    if parts.port is not None:
+        host = f"{host}:{parts.port}"
+    path = parts.path or ""
+    if path == "/":
+        path = ""
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{host}{path}{query}"
+
+
 # these functions were entirely written by AI but still reviewed by human.
 def read_varint(data: bytes, index: int) -> tuple[int, int]:
-    """Read a protobuf varint starting at `index`.
-
-    A varint is a variable-length integer encoding where each byte stores 7 bits of
-    payload and the top bit indicates whether more bytes follow.
-
-    Args:
-        data: Raw byte buffer to read from.
-        index: Current read position in `data`.
-
-    Returns:
-        A tuple of `(value, next_index)` where `value` is the decoded integer and
-        `next_index` is the first byte after the varint.
-    """
+    """Read a protobuf varint starting at ``index`` with bounds validation."""
     value = 0
     shift = 0
+    length = len(data)
     while True:
+        if index >= length:
+            raise ValueError("Truncated protobuf varint")
+        if shift > 63:
+            raise ValueError("Protobuf varint exceeds 64-bit limit")
         byte = data[index]
         index += 1
         value |= (byte & 0x7F) << shift
@@ -48,63 +64,46 @@ def read_varint(data: bytes, index: int) -> tuple[int, int]:
     return value, index
 
 
+def _read_protobuf_field(data: bytes, index: int, wire_type: int) -> tuple[bytes | int, int]:
+    """Read a single protobuf field payload for ``wire_type`` starting at ``index``."""
+    length = len(data)
+    if wire_type == 0:
+        return read_varint(data, index)
+    if wire_type == 1:
+        if index + 8 > length:
+            raise ValueError("Truncated 64-bit protobuf field")
+        return data[index : index + 8], index + 8
+    if wire_type == 2:
+        field_len, index = read_varint(data, index)
+        if field_len < 0 or index + field_len > length:
+            raise ValueError("Truncated length-delimited protobuf field")
+        return data[index : index + field_len], index + field_len
+    if wire_type == 5:
+        if index + 4 > length:
+            raise ValueError("Truncated 32-bit protobuf field")
+        return data[index : index + 4], index + 4
+    raise ValueError(f"Unknown wire type {wire_type}")
+
+
 def parse_protobuf(data: bytes) -> list[tuple[int, int, bytes | int]]:
-    """Parse a protobuf message into a list of generic field tuples.
-
-    This is a low-level parser that understands the protobuf wire format, not any
-    specific message schema. Each field is returned as:
-
-        (field_number, wire_type, value)
-
-    Supported wire types:
-        - 0: varint
-        - 1: 64-bit fixed-width value
-        - 2: length-delimited value
-        - 5: 32-bit fixed-width value
-
-    Args:
-        data: Raw protobuf-encoded bytes.
-
-    Returns:
-        A list of parsed fields, where `value` is either `bytes` or `int`
-        depending on the wire type.
-
-    Raises:
-        ValueError: If an unknown wire type is encountered.
-    """
+    """Parse a protobuf message into a list of generic ``(field_number, wire_type, value)`` tuples."""
     index = 0
     length = len(data)
-    fields = []
+    fields: list[tuple[int, int, bytes | int]] = []
     while index < length:
         key, index = read_varint(data, index)
         wire_type = key & 0x7
         field_num = key >> 3
-        if wire_type == 0:
-            value, index = read_varint(data, index)
-            fields.append((field_num, wire_type, value))
-        elif wire_type == 1:
-            value = data[index : index + 8]
-            index += 8
-            fields.append((field_num, wire_type, value))
-        elif wire_type == 2:
-            field_len, index = read_varint(data, index)
-            value = data[index : index + field_len]
-            index += field_len
-            fields.append((field_num, wire_type, value))
-        elif wire_type == 5:
-            value = data[index : index + 4]
-            index += 4
-            fields.append((field_num, wire_type, value))
-        else:
-            raise ValueError(f"Unknown wire type {wire_type}")
+        value, index = _read_protobuf_field(data, index, wire_type)
+        fields.append((field_num, wire_type, value))
     return fields
 
 
 def _parse_threat_types(t_wire: int, t_val: bytes | int) -> list[int]:
-    if t_wire == 0:
-        return [int(t_val)]
+    if t_wire == 0 and isinstance(t_val, int):
+        return [t_val]
     if t_wire == 2 and isinstance(t_val, bytes):
-        types = []
+        types: list[int] = []
         p_idx = 0
         while p_idx < len(t_val):
             p_val, p_idx = read_varint(t_val, p_idx)
@@ -113,9 +112,9 @@ def _parse_threat_types(t_wire: int, t_val: bytes | int) -> list[int]:
     return []
 
 
-def _parse_threat_fields(threat_fields: list[tuple[int, int, bytes | int]]) -> dict:
+def _parse_threat_fields(threat_fields: list[tuple[int, int, bytes | int]]) -> dict[str, object]:
     threat_url = ""
-    threat_types = []
+    threat_types: list[int] = []
     for t_num, t_wire, t_val in threat_fields:
         if t_num == 1 and t_wire == 2 and isinstance(t_val, bytes):
             threat_url = t_val.decode("utf-8", errors="ignore")
@@ -134,27 +133,11 @@ def _parse_duration_fields(duration_fields: list[tuple[int, int, bytes | int]]) 
     return None
 
 
-def parse_search_urls_response(data: bytes) -> dict:
-    """Parse a Safe Browsing `urls:search` response.
-
-    The response is parsed as a protobuf message and then interpreted according to
-    the expected Safe Browsing schema. The function extracts:
-
-    - matched threat URLs
-    - threat types for each match
-    - cache duration from the response metadata
-
-    Args:
-        data: Raw response bytes returned by the Safe Browsing API.
-
-    Returns:
-        A dictionary with:
-            - `matches`: list of dictionaries with `url` and `threat_types`
-            - `cache_duration_sec`: cache duration in seconds, or `None` if absent
-    """
+def parse_search_urls_response(data: bytes) -> dict[str, object]:
+    """Parse a Safe Browsing ``urls:search`` protobuf response."""
     fields = parse_protobuf(data)
-    matches = []
-    cache_duration_sec = None
+    matches: list[dict[str, object]] = []
+    cache_duration_sec: int | None = None
 
     for field_num, wire_type, value in fields:
         if field_num == 1 and wire_type == 2 and isinstance(value, bytes):
@@ -165,61 +148,111 @@ def parse_search_urls_response(data: bytes) -> dict:
     return {"matches": matches, "cache_duration_sec": cache_duration_sec}
 
 
-async def fetch_safebrowsing(urls: list[str], cog_logger: CustomLogger) -> dict | None:
-    """Query the Google Safe Browsing API for a list of URLs.
-
-    The function limits the request to the first 50 URLs because that is the
-    recommended maximum for a single request. It then sends the URLs as query
-    parameters, reads the binary protobuf response, and parses it into a
-    Python dictionary.
-
-    Args:
-        urls: List of URLs to check against Safe Browsing.
-        cog_logger: Logger used to emit debug information about the request.
-
-    Returns:
-        The parsed response dictionary on HTTP 200, or `None` on failure.
-    """
-    # Limit to 50 URLs per request as per API guidelines.
-    urls_to_check = urls[:50]
-    params = [("key", GOOGLE_API_KEY)]
-    for url in urls_to_check:
-        params.append(("urls", url))
-
-    async with aiohttp.ClientSession() as session:
+async def _query_safebrowsing(
+    session: aiohttp.ClientSession,
+    urls_to_check: list[str],
+    params: list[tuple[str, str]],
+    cog_logger: CustomLogger,
+) -> dict[str, object] | None:
+    try:
         async with session.get(
             "https://safebrowsing.googleapis.com/v5/urls:search",
             params=params,
-        ) as request:
-            cog_logger.debug(f"Checking URLs: {urls_to_check} | API Response Status: {request.status}")
-            if request.status == 200:
-                body = await request.read()
-                return parse_search_urls_response(body)
-            else:
+        ) as response:
+            cog_logger.debug(f"Checking URLs: {urls_to_check} | API Response Status: {response.status}")
+            if response.status != 200:
                 return None
+            body = await response.read()
+            return parse_search_urls_response(body)
+    except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+        cog_logger.warning(f"Safe Browsing request/parse failed: {exc}")
+        return None
+
+
+async def fetch_safebrowsing(
+    urls: list[str],
+    cog_logger: CustomLogger,
+    session: aiohttp.ClientSession | None = None,
+) -> dict[str, object] | None:
+    """Query the Google Safe Browsing v5 API for up to 50 URLs."""
+    if not GOOGLE_API_KEY:
+        cog_logger.warning("Google API key is not configured; skipping Safe Browsing lookup.")
+        return None
+
+    urls_to_check = urls[:50]
+    params: list[tuple[str, str]] = [("key", GOOGLE_API_KEY)]
+    for url in urls_to_check:
+        params.append(("urls", url))
+
+    if session is not None and not session.closed:
+        return await _query_safebrowsing(session, urls_to_check, params, cog_logger)
+
+    async with aiohttp.ClientSession(timeout=SAFEBROWSING_TIMEOUT) as temp_session:
+        return await _query_safebrowsing(temp_session, urls_to_check, params, cog_logger)
+
+
+def _build_warning_description(content: str, filtered_urls: list[str]) -> str:
+    links_block = "\n".join(f"- `{url}`" for url in filtered_urls)
+    suffix = f"\n\nYou were warned due to these links.\n{links_block}"
+    if len(suffix) >= MAX_EMBED_DESCRIPTION_LENGTH:
+        return suffix[: MAX_EMBED_DESCRIPTION_LENGTH - 3] + "..."
+
+    max_content_len = MAX_EMBED_DESCRIPTION_LENGTH - len(suffix)
+    if len(content) > max_content_len:
+        truncated = content[: max(0, max_content_len - 3)] + "..."
+        return f"{truncated}{suffix}"
+    return f"{content}{suffix}"
+
+
+def _extract_canonical_matches(api_result: dict[str, object]) -> list[str]:
+    matches = api_result.get("matches")
+    if not isinstance(matches, list):
+        return []
+    canonical_matches: list[str] = []
+    for match in matches:
+        if not isinstance(match, dict):
+            continue
+        raw_url = match.get("url")
+        if isinstance(raw_url, str):
+            normalized = canonicalize_url(raw_url)
+            if normalized:
+                canonical_matches.append(normalized)
+    return canonical_matches
 
 
 class SafebrowsingCog(commands.Cog):
-    def __init__(self, client):
+    def __init__(self, client: Bot) -> None:
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
         self.url_cache: SimpleMemoryCache = SimpleMemoryCache()
         self.reg_url = r"(?:(?:https?):\/\/)?[\w/\-?=%.]+\.[\w/\-&?=%.]+"
+        self._session: aiohttp.ClientSession | None = None
+
+    def _get_session(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=SAFEBROWSING_TIMEOUT)
+        return self._session
+
+    def cog_unload(self) -> None:
+        if self._session is not None and not self._session.closed:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self._session.close())
+            except RuntimeError:
+                pass
 
     def _extract_urls(self, content: str) -> set[str]:
         matches = re.finditer(self.reg_url, content, re.MULTILINE)
-        removed_protocols = []
+        canonical_urls: set[str] = set()
         for match in matches:
-            if match is None:
-                continue
-            url_fragments = urlsplit(match.group().lower())
-            hostname = f"{url_fragments.hostname}{url_fragments.path}"
-            removed_protocols.append(hostname[4:] if hostname.startswith("None") else hostname)
-        return set(removed_protocols)
+            normalized = canonicalize_url(match.group())
+            if normalized:
+                canonical_urls.add(normalized)
+        return canonical_urls
 
     async def _check_cache(self, urls: set[str]) -> tuple[list[str], list[str]]:
-        filtered_urls = []
-        urls_to_fetch = []
+        filtered_urls: list[str] = []
+        urls_to_fetch: list[str] = []
         for url in urls:
             cached_result = await self.url_cache.get(url)
             if cached_result is True:
@@ -229,21 +262,24 @@ class SafebrowsingCog(commands.Cog):
         return filtered_urls, urls_to_fetch
 
     async def _fetch_and_cache(self, urls_to_fetch: list[str]) -> list[str] | None:
-        api_result = await fetch_safebrowsing(urls_to_fetch, self.logger)
+        api_result = await fetch_safebrowsing(urls_to_fetch, self.logger, session=self._get_session())
         if api_result is None:
             self.logger.warning(
                 f"Failed to fetch Safe Browsing results for URLs: {urls_to_fetch} | API Result: {api_result}"
             )
             return None
-        new_bad_urls = []
-        if api_result.get("matches"):
-            for match in api_result["matches"]:
-                await self.url_cache.set(match["url"], True, ttl=3600)
-                if match["url"] in urls_to_fetch:
-                    urls_to_fetch.remove(match["url"])
-                new_bad_urls.append(match["url"])
-        for url in urls_to_fetch:
-            await self.url_cache.set(url, False, ttl=3600)
+
+        raw_ttl = api_result.get("cache_duration_sec")
+        ttl = raw_ttl if isinstance(raw_ttl, int) and raw_ttl > 0 else DEFAULT_CACHE_TTL
+
+        remaining_safe = set(urls_to_fetch)
+        new_bad_urls = _extract_canonical_matches(api_result)
+        for canonical_match in new_bad_urls:
+            await self.url_cache.set(canonical_match, True, ttl=ttl)
+            remaining_safe.discard(canonical_match)
+
+        for url in remaining_safe:
+            await self.url_cache.set(url, False, ttl=ttl)
         return new_bad_urls
 
     async def _filter_urls(self, urls: set[str]) -> list[str] | None:
@@ -257,9 +293,8 @@ class SafebrowsingCog(commands.Cog):
         filtered_urls.extend(new_bad)
         return filtered_urls
 
-    @commands.Cog.listener("on_message")
-    async def message_event(self, msg: discord.Message) -> None:
-        if not self.client.user or msg.author.id == self.client.user.id or not msg.guild:
+    async def _handle_message(self, msg: discord.Message) -> None:
+        if msg.author.bot or not self.client.user or msg.author.id == self.client.user.id or not msg.guild:
             return
 
         urls = self._extract_urls(msg.content)
@@ -270,11 +305,14 @@ class SafebrowsingCog(commands.Cog):
         if not filtered_urls:
             return
 
-        await msg.delete(reason="Detected as bad url")
+        try:
+            await msg.delete(reason="Detected as bad url")
+        except (discord.Forbidden, discord.NotFound, discord.HTTPException) as exc:
+            self.logger.warning(f"Failed to delete bad-URL message {msg.id}: {exc}")
+
         link_bed = discord.Embed(
             title="Message context",
-            description=f"{msg.content}\n\nYou were warned due to these links.\n"
-            f"{'\n'.join(f'- `{url}`' for url in filtered_urls)}",
+            description=_build_warning_description(msg.content, filtered_urls),
             color=discord.Color.green(),
         )
         link_bed.set_author(name=msg.author.display_name, icon_url=msg.author.display_avatar.url)
@@ -293,9 +331,19 @@ class SafebrowsingCog(commands.Cog):
             dm_info_text="You were warned due to the message above.",
         )
 
+    @commands.Cog.listener("on_message")
+    async def message_event(self, msg: discord.Message) -> None:
+        await self._handle_message(msg)
 
-def setup(client: Bot):
-    if re.match(GOOGLE_API_KEY_REGEX, GOOGLE_API_KEY) is None:
+    @commands.Cog.listener("on_message_edit")
+    async def message_edit_event(self, before: discord.Message, after: discord.Message) -> None:
+        if before.content == after.content:
+            return
+        await self._handle_message(after)
+
+
+def setup(client: Bot) -> None:
+    if not GOOGLE_API_KEY or re.match(GOOGLE_API_KEY_REGEX, GOOGLE_API_KEY) is None:
         client.logger.error("No Google API key provided, skipping bad url detection")
         return
     client.add_cog(SafebrowsingCog(client))

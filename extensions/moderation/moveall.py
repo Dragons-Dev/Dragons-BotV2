@@ -4,27 +4,8 @@ import discord
 from discord.ext import commands
 import pycord.multicog as pycog
 
-from utils import Bot, CustomLogger, SettingsEnum
-
-
-async def _send_ephemeral(ctx: discord.ApplicationContext, content: str) -> None:
-    if ctx.response.is_done():
-        await ctx.followup.send(content, ephemeral=True)
-    else:
-        await ctx.response.send_message(content, ephemeral=True)
-
-
-async def _has_team_role(client: Bot, ctx: discord.ApplicationContext, author: discord.Member) -> bool:
-    if ctx.guild is None or getattr(client, "db", None) is None:
-        return False
-    try:
-        team_role = await client.db.get_setting(setting=SettingsEnum.TeamRole, guild=ctx.guild)
-        role_id = getattr(team_role, "value", None)
-        if role_id is not None:
-            return any(getattr(r, "id", None) == role_id for r in getattr(author, "roles", []))
-    except Exception:
-        pass
-    return False
+from extensions.moderation._helpers import has_team_role, send_ephemeral
+from utils import Bot, CustomLogger
 
 
 async def _is_caller_authorized(
@@ -34,16 +15,21 @@ async def _is_caller_authorized(
     destination: discord.VoiceChannel,
 ) -> bool:
     author = ctx.author
-    guild_perms = getattr(author, "guild_permissions", None)
-    if guild_perms and guild_perms.administrator:
+    if not isinstance(author, discord.Member):
+        return False
+
+    if author.guild_permissions.administrator:
         return True
 
     source_perms = source.permissions_for(author)
     dest_perms = destination.permissions_for(author)
+    if not (source_perms.view_channel and dest_perms.view_channel):
+        return False
+
     if source_perms.move_members and dest_perms.move_members:
         return True
 
-    return await _has_team_role(client, ctx, author)
+    return await has_team_role(client, ctx.guild, author)
 
 
 def _has_bot_permissions(
@@ -63,6 +49,7 @@ async def _execute_mass_move(
     ctx: discord.ApplicationContext,
     destination: discord.VoiceChannel,
     members_to_move: list[discord.Member],
+    logger: CustomLogger,
 ) -> int:
     moved_count = 0
     total = len(members_to_move)
@@ -70,15 +57,15 @@ async def _execute_mass_move(
         try:
             await member.move_to(destination, reason=f"Mass move by {ctx.author}")
             moved_count += 1
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            logger.warning(f"Failed to move member {member.id} to channel {destination.id}: {exc}")
         if index < total - 1:
             await asyncio.sleep(0.15)
     return moved_count
 
 
 class MoveAll(commands.Cog):
-    def __init__(self, client: Bot):
+    def __init__(self, client: Bot) -> None:
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
 
@@ -102,34 +89,41 @@ class MoveAll(commands.Cog):
         ctx: discord.ApplicationContext,
         source: discord.VoiceChannel,
         destination: discord.VoiceChannel,
-    ):
+    ) -> None:
         if source.id == destination.id:
-            await _send_ephemeral(ctx, "Source and destination channels must not be identical.")
+            await send_ephemeral(ctx, "Source and destination channels must not be identical.")
             return
 
         if not await _is_caller_authorized(self.client, ctx, source, destination):
-            await _send_ephemeral(ctx, "You do not have permission to move members between these channels.")
+            await send_ephemeral(ctx, "You do not have permission to move members between these channels.")
             return
 
         if not _has_bot_permissions(ctx, source, destination):
-            await _send_ephemeral(ctx, "I lack Move Members or Connect permissions for the channels.")
+            await send_ephemeral(ctx, "I lack Move Members or Connect permissions for the channels.")
             return
 
         if len(source.members) == 0:
-            await _send_ephemeral(ctx, "There are currently no members in the source channel.")
+            await send_ephemeral(ctx, "There are currently no members in the source channel.")
             return
 
         await ctx.response.defer(ephemeral=True)
 
         members_to_move = list(source.members)
-        moved_count = await _execute_mass_move(ctx, destination, members_to_move)
+        total = len(members_to_move)
+        moved_count = await _execute_mass_move(ctx, destination, members_to_move, self.logger)
+        failed_count = total - moved_count
 
-        member_word = "member" if moved_count == 1 else "members"
-        await ctx.followup.send(
-            f"Successfully moved {moved_count} {member_word} from {source.mention} to {destination.mention}.",
-            ephemeral=True,
-        )
+        if failed_count == 0:
+            member_word = "member" if moved_count == 1 else "members"
+            message = f"Successfully moved {moved_count} {member_word} from {source.mention} to {destination.mention}."
+        else:
+            message = (
+                f"Moved {moved_count}/{total} members from {source.mention} to {destination.mention} "
+                f"({failed_count} failed)."
+            )
+
+        await ctx.followup.send(message, ephemeral=True)
 
 
-def setup(client: Bot):
+def setup(client: Bot) -> None:
     client.add_cog(MoveAll(client))

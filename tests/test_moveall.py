@@ -9,10 +9,15 @@ from extensions.moderation.moveall import MoveAll, setup
 from utils import Bot
 
 
-def create_mock_perms(move_members: bool = True, connect: bool = True) -> MagicMock:
+def create_mock_perms(
+    move_members: bool = True,
+    connect: bool = True,
+    view_channel: bool = True,
+) -> MagicMock:
     perms = MagicMock(spec=discord.Permissions)
     perms.move_members = move_members
     perms.connect = connect
+    perms.view_channel = view_channel
     return perms
 
 
@@ -246,9 +251,51 @@ class TestMoveAll(unittest.IsolatedAsyncioTestCase):
         m4.move_to.assert_awaited_once()
 
         self.ctx.followup.send.assert_awaited_once_with(
-            "Successfully moved 2 members from <#101> to <#202>.",
+            "Moved 2/4 members from <#101> to <#202> (2 failed).",
             ephemeral=True,
         )
+
+    async def test_rejects_team_member_without_view_channel_on_source_or_destination(self):
+        self.author_source_perms.move_members = False
+        self.author_dest_perms.move_members = False
+        self.author_dest_perms.view_channel = False
+        team_role_id = 9999
+        self.client.db.get_setting.return_value = SimpleNamespace(value=team_role_id)
+        self.ctx.author.roles = [SimpleNamespace(id=team_role_id)]
+        self.source.members = [AsyncMock(spec=discord.Member)]
+
+        await self.cog.moveall(self.ctx, self.source, self.destination)
+
+        self.ctx.response.send_message.assert_awaited_once_with(
+            "You do not have permission to move members between these channels.",
+            ephemeral=True,
+        )
+        self.ctx.response.defer.assert_not_awaited()
+
+    async def test_rejects_non_admin_with_move_members_but_without_view_channel(self):
+        self.author_source_perms.view_channel = False
+        self.source.members = [AsyncMock(spec=discord.Member)]
+
+        await self.cog.moveall(self.ctx, self.source, self.destination)
+
+        self.ctx.response.send_message.assert_awaited_once_with(
+            "You do not have permission to move members between these channels.",
+            ephemeral=True,
+        )
+        self.ctx.response.defer.assert_not_awaited()
+
+    @patch("asyncio.sleep", new_callable=AsyncMock)
+    async def test_allows_admin_even_without_view_channel_override(self, _mock_sleep):
+        self.author_source_perms.view_channel = False
+        self.author_dest_perms.view_channel = False
+        self.ctx.author.guild_permissions = discord.Permissions(administrator=True)
+        m1 = AsyncMock(spec=discord.Member)
+        self.source.members = [m1]
+
+        await self.cog.moveall(self.ctx, self.source, self.destination)
+
+        self.ctx.response.defer.assert_awaited_once_with(ephemeral=True)
+        m1.move_to.assert_awaited_once()
 
     def test_setup_registers_cog(self):
         mock_bot = MagicMock(spec=Bot)
