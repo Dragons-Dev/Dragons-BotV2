@@ -9,79 +9,125 @@ TAGESSCHAU_IMAGE = "https://www.ard.de/static/media/appIcon.ts.b846aebc4c4b299d0
 
 
 class InternalHooks(commands.Cog):
-    def __init__(self, client):
+    def __init__(self, client: Bot) -> None:
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
-        self.send_queue: list[tuple[discord.Embed, WebhookType]] = []  # tuple consists of our msg and a custom enum
-        self.webhooks = {}
+        self.send_queue: list[tuple[discord.Embed, WebhookType]] = []
+        self.webhooks: dict[int, dict[int, discord.Webhook]] = {}
 
-    async def get_or_fetch_webhook(self, guild_id: int, channel_id: int) -> discord.Webhook:
-        """
-        Tries getting a webhook from the local cache. if this fails it fetches the webhooks from the discord channel and
-         saves them to the cache.
-        Args:
-            guild_id: ``int`` The guild id of the channel you want to get the webhook for
-            channel_id: ``int`` The channel id you want to get the webhooks from.
+    def cog_unload(self) -> None:
+        if self.send_news.is_running():
+            self.send_news.cancel()
 
-        Returns:
-            ``discord.Webhook`` the webhook associated with this bot and the discord channel.
+    def _evict_webhook(self, guild_id: int, channel_id: int) -> None:
+        guild_hooks = self.webhooks.get(guild_id)
+        if guild_hooks is not None:
+            guild_hooks.pop(channel_id, None)
+
+    async def get_or_fetch_webhook(self, guild_id: int, channel_id: int) -> discord.Webhook | None:
         """
-        guild: discord.Guild = await get_or_fetch(self.client, "guild", guild_id, default=None)
-        channel: discord.TextChannel = await get_or_fetch(guild, "channel", channel_id, default=None)
-        if str(guild_id) not in self.webhooks:
-            self.webhooks[str(guild_id)] = {}  # creating a new dict for the guild
-        if self.webhooks[str(guild_id)].get(str(channel_id)):
-            return self.webhooks[str(guild_id)][(str(channel_id))]  # if the webhook is cached, return it
-        hooks = await channel.webhooks()  # else fetch all webhooks from our setting channel
-        if f"{self.client.user.name} Webhook" in [hook.name for hook in hooks]:  # check if we have a webhook
-            webhook = [hook for hook in hooks if hook.name == f"{self.client.user.name} Webhook"][0]
-            self.webhooks[str(guild_id)][str(channel_id)] = webhook  # select the webhook and save it to the cache
-        else:
-            webhook = await channel.create_webhook(name=f"{self.client.user.name} Webhook")
-            self.webhooks[str(guild_id)][str(channel_id)] = webhook  # else create the webhook and save it to the cache
+        Tries getting a webhook from the local cache. If this fails it fetches the webhooks from the Discord channel
+        and saves them to the cache.
+        """
+        if self.client.user is None:
+            return None
+
+        cached = self.webhooks.get(guild_id, {}).get(channel_id)
+        if cached is not None:
+            return cached
+
+        guild = await get_or_fetch(self.client, discord.Guild, guild_id, default=None)
+        if guild is None:
+            self.logger.warning(f"Guild {guild_id} not found when resolving webhook.")
+            return None
+
+        channel = await get_or_fetch(guild, discord.TextChannel, channel_id, default=None)
+        if not isinstance(channel, discord.TextChannel):
+            self.logger.warning(f"TextChannel {channel_id} not found in guild {guild_id}.")
+            return None
+
+        expected_name = f"{self.client.user.name} Webhook"
+        hooks = await channel.webhooks()
+        webhook = next(
+            (
+                hook
+                for hook in hooks
+                if hook.name == expected_name and hook.user == self.client.user and hook.token is not None
+            ),
+            None,
+        )
+        if webhook is None:
+            webhook = await channel.create_webhook(name=expected_name)
+
+        self.webhooks.setdefault(guild_id, {})[channel_id] = webhook
         return webhook
 
+    def _drain_batch(self) -> dict[WebhookType, list[discord.Embed]]:
+        sub_lists: dict[WebhookType, list[discord.Embed]] = {}
+        remaining: list[tuple[discord.Embed, WebhookType]] = []
+        for embed, receiver in self.send_queue:
+            bucket = sub_lists.setdefault(receiver, [])
+            if len(bucket) < 10:
+                bucket.append(embed)
+            else:
+                remaining.append((embed, receiver))
+        self.send_queue = remaining
+        return sub_lists
+
+    async def _send_tagesschau_to_guild(
+        self,
+        guild_id: int,
+        channel_id: int,
+        embeds: list[discord.Embed],
+    ) -> None:
+        try:
+            webhook = await self.get_or_fetch_webhook(guild_id, channel_id)
+            if webhook is None:
+                return
+            await webhook.send(embeds=embeds, username="Tagesschau", avatar_url=TAGESSCHAU_IMAGE)
+        except discord.NotFound:
+            self._evict_webhook(guild_id, channel_id)
+            try:
+                webhook = await self.get_or_fetch_webhook(guild_id, channel_id)
+                if webhook is not None:
+                    await webhook.send(embeds=embeds, username="Tagesschau", avatar_url=TAGESSCHAU_IMAGE)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as retry_exc:
+                self._evict_webhook(guild_id, channel_id)
+                self.logger.warning(
+                    f"Failed to send Tagesschau webhook after retry for guild {guild_id} channel {channel_id}: {retry_exc}"
+                )
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            self._evict_webhook(guild_id, channel_id)
+            self.logger.warning(f"Failed to send Tagesschau webhook for guild {guild_id} channel {channel_id}: {exc}")
+
     @tasks.loop(minutes=1)
-    async def send_news(self):
-        if len(self.send_queue) <= 0:
+    async def send_news(self) -> None:
+        if not self.send_queue:
             return
 
-        sub_lists: dict[WebhookType, list[discord.Embed]] = {}
-        rem_list = []
-        for msg, rcv in self.send_queue:  # preparing the messages to send.
-            message: discord.Embed = msg
-            receiver: WebhookType = rcv
-            if receiver not in sub_lists:
-                sub_lists[receiver] = []
-            if len(sub_lists[receiver]) >= 10:
-                pass
-            else:
-                sub_lists[receiver].append(message)
-                rem_list.append((message, receiver))
+        sub_lists = self._drain_batch()
+        tagesschau_embeds = sub_lists.get(WebhookType.Tagesschau)
+        if not tagesschau_embeds:
+            return
 
-        [self.send_queue.remove(item) for item in rem_list]  # type: ignore
+        resp = await self.client.db.get_all_settings(SettingsEnum.TagesschauChannel)
+        if not resp:
+            return
 
-        if sub_lists[WebhookType.Tagesschau] is not None:
-            resp = await self.client.db.get_all_settings(SettingsEnum.TagesschauChannel)
-            # get all guilds which want news
-            if resp is None:
-                return  # if no guild wants news, return
-            for setting in resp:
-                webhook = await self.get_or_fetch_webhook(setting.guild, setting.value)
-                await webhook.send(
-                    embeds=sub_lists[WebhookType.Tagesschau], username="Tagesschau", avatar_url=TAGESSCHAU_IMAGE
-                )
+        for setting in resp:
+            await self._send_tagesschau_to_guild(setting.guild, setting.value, tagesschau_embeds)
 
     @commands.Cog.listener("on_webhook_entry")
-    async def on_webhook_entry(self, entries: list[tuple[discord.Embed, WebhookType]]):
+    async def on_webhook_entry(self, entries: list[tuple[discord.Embed, WebhookType]]) -> None:
         self.send_queue.extend(entries)
         self.logger.debug(f"{len(entries)} messages added to queue.")
         self.logger.debug(f"{len(self.send_queue)} messages in queue.")
 
     @commands.Cog.listener("on_start_done")
-    async def start_done(self):
-        self.send_news.start()
+    async def start_done(self) -> None:
+        if not self.send_news.is_running():
+            self.send_news.start()
 
 
-def setup(client):
+def setup(client: Bot) -> None:
     client.add_cog(InternalHooks(client))

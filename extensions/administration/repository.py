@@ -30,7 +30,7 @@ class BotStatusRepository(BaseRepository):
             query = select(BotStatus).where(BotStatus.id == id_)
             result = (await session.execute(query)).scalar_one_or_none()
             if result is None:
-                return None
+                return
             if activity_type is not None:
                 result.activity_type = int(activity_type)
             if status is not None:
@@ -38,27 +38,35 @@ class BotStatusRepository(BaseRepository):
             if activity_name is not None:
                 result.activity_name = activity_name
 
+    async def get_by_id(self, id_: int) -> BotStatus | None:
+        """Fetch a single BotStatus entry by primary key."""
+        async with self.session() as session:
+            query = select(BotStatus).where(BotStatus.id == id_)
+            return (await session.execute(query)).scalar_one_or_none()
+
+    async def list_all(self) -> list[BotStatus]:
+        """Return all BotStatus entries."""
+        async with self.session() as session:
+            query = select(BotStatus)
+            return list((await session.execute(query)).scalars().all())
+
     async def get_bot_status(self, id_: int | None) -> BotStatus | Sequence[BotStatus] | None:
         """
         Gets the bot status from the database.
         Args:
-            id_:
+            id_: Optional primary key to fetch a specific status.
 
         Returns:
-            A BotStatus object, a list of it or None. The BotStatus object uses py-cords enums for activity_type and
-            status. You will have to convert them to the correct type, to use them effectively.
+            A BotStatus object, a list of BotStatus objects, or None.
         """
-        async with self.session() as session:
-            if id_:
-                query = select(BotStatus).where(BotStatus.id == id_)
-            else:
-                query = select(BotStatus)
-            bot_status = (await session.execute(query)).scalars().all()
-        if len(bot_status) == 0:
+        if id_ is not None:
+            return await self.get_by_id(id_)
+        bot_statuses = await self.list_all()
+        if not bot_statuses:
             return None
-        if len(bot_status) == 1:
-            return bot_status[0]
-        return bot_status
+        if len(bot_statuses) == 1:
+            return bot_statuses[0]
+        return bot_statuses
 
     async def delete_bot_status(self, id_: int) -> None:
         async with self.session() as session:

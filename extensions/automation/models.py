@@ -12,7 +12,7 @@ class Join2Create(Base):
     owner_id: Mapped[int] = mapped_column(BigInteger)
     derived_channel: Mapped[int] = mapped_column(BigInteger)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (
             f"<Join2Create(channel={self.channel}, owner_id={self.owner_id}, derived_channel={self.derived_channel})>"
         )

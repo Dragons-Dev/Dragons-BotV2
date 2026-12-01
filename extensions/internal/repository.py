@@ -32,6 +32,16 @@ class EnabledCommandsRepository(BaseRepository):
                 return True
             return bool(result.enabled)
 
+    async def get_disabled_commands(self, guild: discord.Guild) -> set[str]:
+        """Returns the set of explicitly disabled command names for a guild in a single query."""
+        async with self.session() as session:
+            query = select(EnabledCommands.command_name).where(
+                EnabledCommands.guild_id == guild.id,
+                EnabledCommands.enabled.is_(False),
+            )
+            rows = (await session.execute(query)).scalars().all()
+            return set(rows)
+
     async def toggle_command(self, guild: discord.Guild, command_name: str) -> bool:
         """
         Toggles the enabled status of a command for a guild.

@@ -1,13 +1,31 @@
 import discord
 from discord.ext import commands
 
-from utils import Bot, ButtonInfo, CustomLogger, SettingsEnum
+from utils import Bot, ButtonInfo, CustomLogger, Settings, SettingsEnum
+
+
+async def _resolve_feedback_channel(client: Bot, guild: discord.Guild) -> discord.TextChannel | None:
+    feedback_setting = await client.db.get_setting(SettingsEnum.FeedbackChannel, guild)
+    if not isinstance(feedback_setting, Settings):
+        return None
+    channel = await guild.get_or_fetch(discord.TextChannel, feedback_setting.value, default=None)
+    if isinstance(channel, discord.TextChannel):
+        return channel
+    return None
 
 
 class FeedbackModal(discord.ui.Modal):
-    def __init__(self, guild: discord.Guild, client: Bot, *args, **kwargs) -> None:
+    def __init__(
+        self,
+        guild: discord.Guild,
+        client: Bot,
+        logger: CustomLogger | None = None,
+        *args,
+        **kwargs,
+    ) -> None:
         self.guild: discord.Guild = guild
         self.client: Bot = client
+        self.logger: CustomLogger = logger or client.logger
         super().__init__(*args, **kwargs)
         self.add_item(
             discord.ui.InputText(
@@ -19,32 +37,52 @@ class FeedbackModal(discord.ui.Modal):
         )
         self.add_item(
             discord.ui.InputText(
-                label="Feedback", placeholder="Write your feedback here!", style=discord.InputTextStyle.long
+                label="Feedback",
+                placeholder="Write your feedback here!",
+                style=discord.InputTextStyle.long,
+                max_length=4000,
+                required=True,
             )
         )
 
-    async def callback(self, interaction: discord.Interaction):
+    async def callback(self, interaction: discord.Interaction) -> None:
+        feedback_text = (self.children[1].value or "").strip()
+        if not feedback_text:
+            await interaction.respond("Feedback cannot be empty.", ephemeral=True)
+            return
+
+        feedback_channel = await _resolve_feedback_channel(self.client, self.guild)
+        if feedback_channel is None:
+            await interaction.respond(
+                "Feedback channel is not configured or no longer available. Please contact an administrator.",
+                ephemeral=True,
+            )
+            return
+
         embed = discord.Embed(
             title="Feedback",
-            description=self.children[1].value,
+            description=feedback_text,
             color=discord.Color.blurple(),
         )
-        await interaction.response.send_message(
-            embeds=[embed], ephemeral=True, view=ButtonInfo("The embed you are seeing is sent to the administrators.")
+        try:
+            await feedback_channel.send(embeds=[embed])
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            self.logger.warning(f"Failed to send feedback in guild {self.guild.id}: {exc}")
+            await interaction.respond(
+                "Failed to deliver your feedback. Please contact an administrator.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.respond(
+            embeds=[embed],
+            ephemeral=True,
+            view=ButtonInfo("The embed you are seeing is sent to the administrators."),
         )
-        if self.guild is None:
-            return
-        feedback_id = await self.client.db.get_setting(SettingsEnum.FeedbackChannel, self.guild)
-        if not feedback_id:
-            return
-        feedback_channel = await self.guild.get_or_fetch(discord.TextChannel, feedback_id.value, default=None)
-        if not feedback_channel:
-            return
-        await feedback_channel.send(embeds=[embed])
 
 
 class Feedback(commands.Cog):
-    def __init__(self, client):
+    def __init__(self, client: Bot) -> None:
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
 
@@ -53,10 +91,22 @@ class Feedback(commands.Cog):
         description="Send feedback to the discord guild.",
         contexts={discord.InteractionContextType.guild},
     )
-    async def feedback(self, ctx: discord.ApplicationContext):
-        await ctx.response.send_modal(FeedbackModal(ctx.guild, self.client, title="Feedback Modal"))
+    @commands.cooldown(1, 60, commands.BucketType.user)
+    async def feedback(self, ctx: discord.ApplicationContext) -> None:
+        if ctx.guild is None:
+            await ctx.respond("This command can only be used in a server.", ephemeral=True)
+            return
+
+        feedback_channel = await _resolve_feedback_channel(self.client, ctx.guild)
+        if feedback_channel is None:
+            await ctx.respond(
+                "Feedback is not configured on this server. Please contact an administrator.",
+                ephemeral=True,
+            )
+            return
+
+        await ctx.response.send_modal(FeedbackModal(ctx.guild, self.client, self.logger, title="Feedback Modal"))
 
 
 def setup(client: Bot) -> None:
-    client.logger.warning(f"{Feedback.__qualname__} should be reviewed and rewritten in future.")
     client.add_cog(Feedback(client))

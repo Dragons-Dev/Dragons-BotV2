@@ -1,8 +1,9 @@
-# type: ignore
+import asyncio
 import enum
-import json
 from functools import partial
+import json
 from random import choice
+from typing import Any, cast
 
 import discord
 from discord import DiscordException, ui
@@ -10,7 +11,18 @@ from discord.ext import commands
 
 from utils import Bot, CallbackButton, CustomLogger, Settings, SettingsEnum
 
+from .models import Join2Create as Join2CreateModel
 from .repository import Join2CreateRepository
+
+_channel_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_channel_lock(channel_id: int) -> asyncio.Lock:
+    lock = _channel_locks.get(channel_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _channel_locks[channel_id] = lock
+    return lock
 
 
 class ButtonEnum(enum.Enum):
@@ -59,17 +71,15 @@ def _get_overwrite_for_item(
 async def create_overwrite_from_select(
     *, channel: discord.VoiceChannel, overwrite_items: list[discord.Role | discord.Member], banning: bool, bot: Bot
 ) -> dict[discord.Member | discord.Role, discord.PermissionOverwrite]:
-    permission_overwrites = channel.overwrites
+    permission_overwrites: dict[discord.Member | discord.Role, discord.PermissionOverwrite] = dict(channel.overwrites)
     derived_overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] = {}
     if not banning:
         join2create_repo = Join2CreateRepository(bot.db.session_maker)
         current_join2create = await join2create_repo.get(channel)
         if current_join2create is not None:
-            derived_channel: discord.VoiceChannel | None = await bot.get_or_fetch(
-                discord.VoiceChannel, current_join2create.derived_channel
-            )
-            if derived_channel is not None:
-                derived_overwrites = derived_channel.overwrites
+            derived_channel = await bot.get_or_fetch(discord.VoiceChannel, current_join2create.derived_channel)
+            if isinstance(derived_channel, discord.VoiceChannel):
+                derived_overwrites = dict(derived_channel.overwrites)
 
     team_role_setting = (
         await bot.db.get_setting(setting=SettingsEnum.TeamRole, guild=channel.guild) if channel.guild else None
@@ -136,105 +146,139 @@ async def build_join2create_overwrites(
     return overwrites
 
 
-async def _next_button_func(interaction: discord.Interaction, next_function: ButtonEnum):
-    """
-    Gate function that validates the user can use the button before sending a modal.
+async def _verify_j2c_owner(
+    interaction: discord.Interaction,
+) -> tuple[discord.VoiceChannel, Join2CreateModel] | None:
+    """Re-verifies at modal submit time that the caller is still in and owns the temporary voice channel."""
+    user = interaction.user
+    channel = interaction.channel
+    if not isinstance(user, discord.Member) or not isinstance(channel, discord.VoiceChannel):
+        await interaction.respond("This action can only be used inside a temporary voice channel.", ephemeral=True)
+        return None
 
-    This function handles common validation checks (interaction context, guild context, voice channel)
-    and then dispatches to the appropriate modal based on the next_function parameter.
+    if user.voice is None or user.voice.channel != channel:
+        await interaction.respond("You must be in this voice channel to change its settings.", ephemeral=True)
+        return None
 
-    Args:
-        interaction (discord.Interaction): The interaction that triggered the callback.
-        next_function (ButtonEnum): The type of modal to display. Options: ``ButtonEnum.SET_USER_LIMIT``, ``ButtonEnum.CHANGE_BITRATE``, etc.
+    client = cast(Bot, interaction.client)
+    join2create_repo = Join2CreateRepository(client.db.session_maker)
+    temp_voice = await join2create_repo.get(channel)
+    if temp_voice is None:
+        await interaction.respond("This channel is not a temporary voice channel.", ephemeral=True)
+        return None
 
-    Raises:
-        DiscordException: If validation fails (no interaction, not in guild, or not in voice channel).
-    """
-    # Validate interaction exists
+    if user.id != temp_voice.owner_id:
+        await interaction.respond(
+            f"You are not the owner of this channel. <@{temp_voice.owner_id}> is the owner!",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return None
+
+    return channel, temp_voice
+
+
+async def _dispatch_button_action(
+    interaction: discord.Interaction,
+    next_function: ButtonEnum,
+    channel: discord.VoiceChannel,
+    temp_voice: Join2CreateModel,
+) -> None:
+    match next_function:
+        case ButtonEnum.SET_USER_LIMIT:
+            await interaction.response.send_modal(SetUserLimit())
+        case ButtonEnum.CLAIM_OWNERSHIP:
+            await transfer_ownership(interaction, channel, temp_voice)
+        case ButtonEnum.BAN_ROLE:
+            await interaction.response.send_modal(BanRole())
+        case ButtonEnum.UNBAN_ROLE:
+            await interaction.response.send_modal(UnbanRole())
+        case ButtonEnum.BAN_USER:
+            await interaction.response.send_modal(BanUser())
+        case ButtonEnum.UNBAN_USER:
+            await interaction.response.send_modal(UnbanUser())
+        case ButtonEnum.CHANGE_BITRATE:
+            max_kbps = int(interaction.guild.bitrate_limit / 1000) if interaction.guild else 96
+            await interaction.response.send_modal(ChangeBitRate(max_kbps))
+        case ButtonEnum.RESET_PERMISSIONS:
+            await reset_permission(interaction, channel, temp_voice)
+        case _:
+            raise DiscordException(f"Unknown modal function: {next_function}")
+
+
+async def _next_button_func(interaction: discord.Interaction, next_function: ButtonEnum) -> None:
+    """Gate function that validates the user can use the button before dispatching to a modal or action."""
     if interaction is None or interaction.user is None:
         raise DiscordException("Interaction triggered without interaction context.")
 
-    # Validate user is in a guild (not a DM)
-    elif isinstance(interaction.user, discord.User):
+    if not isinstance(interaction.user, discord.Member):
         raise DiscordException("Interaction triggered out of guild context.")
 
-    # Validate user is in a voice channel
-    elif interaction.user.voice:
-        channel = interaction.user.voice.channel
-
-        if channel != interaction.channel:
-            await interaction.respond("You must be in the same channel to change its settings.", ephemeral=True)
-            return
-
-        client: Bot = interaction.client
-        join2create_repo = Join2CreateRepository(client.db.session_maker)
-        temp_voice = await join2create_repo.get(channel)
-        if temp_voice is None:
-            await interaction.respond("This channel is not a temporary voice channel.", ephemeral=True)
-            return
-
-        if next_function != ButtonEnum.CLAIM_OWNERSHIP and interaction.user.id != temp_voice.owner_id:
-            await interaction.respond(
-                f"You are not the owner of this channel <@{temp_voice.owner_id}> is the owner!",
-                ephemeral=True,
-                allowed_mentions=None,
-            )
-            return
-
-        # Dispatch to appropriate modal based on next_function parameter
-        match next_function:
-            case ButtonEnum.SET_USER_LIMIT:
-                await interaction.response.send_modal(SetUserLimit())
-            case ButtonEnum.CLAIM_OWNERSHIP:
-                await transfer_ownership(interaction, channel, temp_voice)
-            case ButtonEnum.BAN_ROLE:
-                await interaction.response.send_modal(BanRole())
-            case ButtonEnum.UNBAN_ROLE:
-                await interaction.response.send_modal(UnbanRole())
-            case ButtonEnum.BAN_USER:
-                await interaction.response.send_modal(BanUser())
-            case ButtonEnum.UNBAN_USER:
-                await interaction.response.send_modal(UnbanUser())
-            case ButtonEnum.CHANGE_BITRATE:
-                await interaction.response.send_modal(ChangeBitRate(int(interaction.guild.bitrate_limit / 1000)))
-            case ButtonEnum.RESET_PERMISSIONS:
-                await reset_permission(interaction, channel, temp_voice)
-            case _:
-                raise DiscordException(f"Unknown modal function: {next_function}")
-
-    else:
+    if not interaction.user.voice or not isinstance(interaction.user.voice.channel, discord.VoiceChannel):
         await interaction.respond("You must be in the voice channel to change its settings.", ephemeral=True)
+        return
+
+    channel = interaction.user.voice.channel
+    if channel != interaction.channel:
+        await interaction.respond("You must be in the same channel to change its settings.", ephemeral=True)
+        return
+
+    client = cast(Bot, interaction.client)
+    join2create_repo = Join2CreateRepository(client.db.session_maker)
+    temp_voice = await join2create_repo.get(channel)
+    if temp_voice is None:
+        await interaction.respond("This channel is not a temporary voice channel.", ephemeral=True)
+        return
+
+    if next_function != ButtonEnum.CLAIM_OWNERSHIP and interaction.user.id != temp_voice.owner_id:
+        await interaction.respond(
+            f"You are not the owner of this channel <@{temp_voice.owner_id}> is the owner!",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        return
+
+    await _dispatch_button_action(interaction, next_function, channel, temp_voice)
 
 
 class SetUserLimit(ui.DesignerModal):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(title="Set user limit")
         self.add_item(
             ui.Label("Set member limit").set_input_text(placeholder="0-99"),
         )
 
-    async def callback(self, interaction: discord.Interaction):
-        label: ui.Label = self.children[0]
-        component: ui.InputText = label.item
+    async def callback(self, interaction: discord.Interaction) -> None:
+        verified = await _verify_j2c_owner(interaction)
+        if verified is None:
+            return
+        channel, _ = verified
+
+        label = cast(ui.Label, self.children[0])
+        component = cast(ui.InputText, label.item)
         try:
-            if component.value is not None:
-                new_limit = int(component.value)
-                if new_limit < 0 or new_limit > 99:
-                    raise ValueError
-                if new_limit == 0:
-                    new_limit = None
-
-                channel: discord.VoiceChannel = interaction.channel
-
-                await channel.edit(
-                    user_limit=new_limit,
-                    reason=f"[J2C] {interaction.user.global_name} changed user limit to {new_limit or 'no limit'}.",
-                )
-                await interaction.respond(f"Changed user limit to {new_limit or 'no limit'}.", ephemeral=True)
-            else:
+            if component.value is None:
+                raise ValueError
+            parsed_limit = int(component.value)
+            if parsed_limit < 0 or parsed_limit > 99:
                 raise ValueError
         except ValueError:
             await interaction.respond("Please enter a valid number between 0-99 (0 is unlimited).", ephemeral=True)
+            return
+
+        new_limit: int | None = None if parsed_limit == 0 else parsed_limit
+        actor_name = interaction.user.global_name if interaction.user else "Unknown"
+        async with _get_channel_lock(channel.id):
+            try:
+                await channel.edit(
+                    user_limit=new_limit or 0,
+                    reason=f"[J2C] {actor_name} changed user limit to {new_limit or 'no limit'}.",
+                )
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await interaction.respond("Failed to update channel user limit.", ephemeral=True)
+                return
+
+        await interaction.respond(f"Changed user limit to {new_limit or 'no limit'}.", ephemeral=True)
 
 
 def _get_target_overwrite(
@@ -242,7 +286,7 @@ def _get_target_overwrite(
     target: discord.Member | discord.Role,
 ) -> discord.PermissionOverwrite:
     if hasattr(channel, "overwrites_for"):
-        ow = channel.overwrites_for(target)
+        ow = channel.overwrites_for(cast(Any, target))
         if isinstance(ow, discord.PermissionOverwrite):
             return discord.PermissionOverwrite.from_pair(*ow.pair())
     existing = next((t for t in getattr(channel, "overwrites", {}) if getattr(t, "id", None) == target.id), None)
@@ -263,7 +307,7 @@ def _get_derived_owner_overwrite(
     if not has_derived_ow:
         return None
     if hasattr(derived_channel, "overwrites_for"):
-        ow = derived_channel.overwrites_for(prev_target)
+        ow = derived_channel.overwrites_for(cast(Any, prev_target))
         if isinstance(ow, discord.PermissionOverwrite):
             return discord.PermissionOverwrite.from_pair(*ow.pair())
     prev_ow = next(
@@ -294,63 +338,71 @@ async def _cleanup_previous_owner_permissions(
         return
 
     derived_channel = await bot.get_or_fetch(discord.VoiceChannel, derived_channel_id)
-    new_ow = _get_derived_owner_overwrite(derived_channel, previous_owner_id, prev_target)
+    new_ow = _get_derived_owner_overwrite(
+        derived_channel if isinstance(derived_channel, discord.VoiceChannel) else None,
+        previous_owner_id,
+        prev_target,
+    )
 
     try:
         await channel.set_permissions(prev_target, overwrite=new_ow)
-    except (discord.Forbidden, discord.HTTPException):
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
         pass
 
 
-async def transfer_ownership(interaction: discord.Interaction, channel: discord.VoiceChannel, temp_voice):
-    """
-    Transfers ownership of the temporary voice channel to the interaction user.
-
-    Args:
-        interaction (discord.Interaction): The interaction that triggered the callback.
-        channel (discord.VoiceChannel): The voice channel to transfer ownership of.
-        temp_voice (Join2Create): The database entry for the temporary voice channel.
-    """
-    if interaction.user.id == temp_voice.owner_id:
-        await interaction.respond("You are already the owner of this channel.", ephemeral=True)
+async def transfer_ownership(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel,
+    temp_voice: Join2CreateModel,
+) -> None:
+    """Transfers ownership of the temporary voice channel to the interaction user."""
+    user = interaction.user
+    if not isinstance(user, discord.Member):
+        await interaction.respond("This action can only be used in a server.", ephemeral=True)
         return
 
-    if temp_voice.owner_id in [m.id for m in channel.members]:
-        await interaction.respond("The owner of this channel is still in the channel.", ephemeral=True)
-        return
+    async with _get_channel_lock(channel.id):
+        if user.id == temp_voice.owner_id:
+            await interaction.respond("You are already the owner of this channel.", ephemeral=True)
+            return
 
-    client: Bot = interaction.client
+        if temp_voice.owner_id in [m.id for m in channel.members]:
+            await interaction.respond("The owner of this channel is still in the channel.", ephemeral=True)
+            return
 
-    owner_ow = _get_target_overwrite(channel, interaction.user)
-    owner_ow.update(view_channel=True, connect=True, move_members=True)
-    try:
-        await channel.set_permissions(interaction.user, overwrite=owner_ow)
-    except (discord.Forbidden, discord.HTTPException) as e:
-        logger = CustomLogger("Join2Create/VoiceBoard", client.boot_time)
-        logger.error(f"Failed to set permissions for new owner {interaction.user.id}: {e}")
-        await interaction.respond(
-            "Failed to update channel permissions. Ownership was not transferred.", ephemeral=True
+        client = cast(Bot, interaction.client)
+        owner_ow = _get_target_overwrite(channel, user)
+        owner_ow.update(view_channel=True, connect=True, move_members=True)
+        try:
+            await channel.set_permissions(user, overwrite=owner_ow)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            logger = CustomLogger("Join2Create/VoiceBoard", client.boot_time)
+            logger.error(f"Failed to set permissions for new owner {user.id}: {exc}")
+            await interaction.respond(
+                "Failed to update channel permissions. Ownership was not transferred.", ephemeral=True
+            )
+            return
+
+        join2create_repo = Join2CreateRepository(client.db.session_maker)
+        await join2create_repo.update(channel, user)
+
+        await _cleanup_previous_owner_permissions(
+            channel=channel,
+            previous_owner_id=temp_voice.owner_id,
+            derived_channel_id=temp_voice.derived_channel,
+            bot=client,
         )
-        return
 
-    join2create_repo = Join2CreateRepository(client.db.session_maker)
-    # Transfer ownership in the database
-    await join2create_repo.update(channel, interaction.user)
-
-    await _cleanup_previous_owner_permissions(
-        channel=channel,
-        previous_owner_id=temp_voice.owner_id,
-        derived_channel_id=temp_voice.derived_channel,
-        bot=client,
-    )
-
-    if interaction.message:
-        await interaction.message.edit(view=VoiceBoard(client=client, voice_owner=interaction.user))
-    await interaction.respond(f"You are now the owner of {channel.name}.", ephemeral=True)
+        if interaction.message:
+            try:
+                await interaction.message.edit(view=VoiceBoard(client=client, voice_owner=user))
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                pass
+        await interaction.respond(f"You are now the owner of {channel.name}.", ephemeral=True)
 
 
 class BanRole(ui.DesignerModal):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(title="Ban Role")
         self.add_item(
             ui.Label(
@@ -361,15 +413,23 @@ class BanRole(ui.DesignerModal):
             )
         )
 
-    async def callback(self, interaction: discord.Interaction):
-        label: ui.Label = self.children[0]
-        select: ui.Select = label.item
-        selected_roles: list[discord.Role] = select.values
-        if not selected_roles:
-            return  # this case can't happen since the field is required to be filled
+    async def callback(self, interaction: discord.Interaction) -> None:
+        verified = await _verify_j2c_owner(interaction)
+        if verified is None:
+            return
+        channel, _ = verified
 
-        team_role_setting = await interaction.client.db.get_setting(
-            setting=SettingsEnum.TeamRole, guild=interaction.guild
+        label = cast(ui.Label, self.children[0])
+        select = cast(ui.Select, label.item)
+        selected_roles = cast(list[discord.Role], list(select.values or []))
+        if not selected_roles:
+            return
+
+        client = cast(Bot, interaction.client)
+        team_role_setting = (
+            await client.db.get_setting(setting=SettingsEnum.TeamRole, guild=interaction.guild)
+            if interaction.guild
+            else None
         )
         if isinstance(team_role_setting, Settings):
             selected_roles = [role for role in selected_roles if role.id != team_role_setting.value]
@@ -377,22 +437,28 @@ class BanRole(ui.DesignerModal):
                 await interaction.respond("The team role cannot be banned.", ephemeral=True)
                 return
 
-        channel: discord.VoiceChannel = interaction.channel
-        await channel.edit(
-            overwrites=await create_overwrite_from_select(
+        async with _get_channel_lock(channel.id):
+            overwrites = await create_overwrite_from_select(
                 channel=channel,
-                overwrite_items=selected_roles,
+                overwrite_items=cast(list[discord.Role | discord.Member], selected_roles),
                 banning=True,
-                bot=interaction.client,
+                bot=client,
             )
-        )
+            try:
+                await channel.edit(overwrites=overwrites)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await interaction.respond("Failed to update channel permissions.", ephemeral=True)
+                return
+
         await interaction.respond(
-            f"Banned {'\n'.join([role.mention for role in selected_roles])} from {channel.mention}.", ephemeral=True
+            f"Banned {'\n'.join([role.mention for role in selected_roles])} from {channel.mention}.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
 
 class UnbanRole(ui.DesignerModal):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(title="Unban Role")
         self.add_item(
             ui.Label(
@@ -403,23 +469,36 @@ class UnbanRole(ui.DesignerModal):
             )
         )
 
-    async def callback(self, interaction: discord.Interaction):
-        label: ui.Label = self.children[0]
-        select: ui.Select = label.item
-        selected_roles: list[discord.Role] = select.values
+    async def callback(self, interaction: discord.Interaction) -> None:
+        verified = await _verify_j2c_owner(interaction)
+        if verified is None:
+            return
+        channel, _ = verified
+
+        label = cast(ui.Label, self.children[0])
+        select = cast(ui.Select, label.item)
+        selected_roles = cast(list[discord.Role], list(select.values or []))
         if not selected_roles:
-            return  # this case can't happen since the field is required to be filled
-        channel: discord.VoiceChannel = interaction.channel
-        await channel.edit(
-            overwrites=await create_overwrite_from_select(
+            return
+
+        client = cast(Bot, interaction.client)
+        async with _get_channel_lock(channel.id):
+            overwrites = await create_overwrite_from_select(
                 channel=channel,
-                overwrite_items=selected_roles,
+                overwrite_items=cast(list[discord.Role | discord.Member], selected_roles),
                 banning=False,
-                bot=interaction.client,
+                bot=client,
             )
-        )
+            try:
+                await channel.edit(overwrites=overwrites)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await interaction.respond("Failed to update channel permissions.", ephemeral=True)
+                return
+
         await interaction.respond(
-            f"Unbanned {'\n'.join([role.mention for role in selected_roles])} from {channel.mention}.", ephemeral=True
+            f"Unbanned {'\n'.join([role.mention for role in selected_roles])} from {channel.mention}.",
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
 
@@ -437,7 +516,7 @@ def _is_team_member(
 
 
 class BanUser(ui.DesignerModal):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(title="Ban User")
         self.add_item(
             ui.Label(
@@ -448,51 +527,66 @@ class BanUser(ui.DesignerModal):
             )
         )
 
-    async def callback(self, interaction: discord.Interaction):
-        label: ui.Label = self.children[0]
-        select: ui.Select = label.item
-        selected_users: list[discord.Member] = select.values
-        if not selected_users:
-            return  # this case can't happen since the field is required to be filled
+    async def callback(self, interaction: discord.Interaction) -> None:
+        verified = await _verify_j2c_owner(interaction)
+        if verified is None:
+            return
+        channel, _ = verified
 
-        team_role_setting = await interaction.client.db.get_setting(
-            setting=SettingsEnum.TeamRole, guild=interaction.guild
+        label = cast(ui.Label, self.children[0])
+        select = cast(ui.Select, label.item)
+        selected_users = cast(list[discord.Member], list(select.values or []))
+        if not selected_users:
+            return
+
+        client = cast(Bot, interaction.client)
+        team_role_setting = (
+            await client.db.get_setting(setting=SettingsEnum.TeamRole, guild=interaction.guild)
+            if interaction.guild
+            else None
         )
         team_role_id = team_role_setting.value if isinstance(team_role_setting, Settings) else None
+        bot_user_id = client.user.id if client.user else None
+        caller_id = interaction.user.id if interaction.user else None
 
         selected_users = [
             u
             for u in selected_users
-            if u.id not in (interaction.user.id, interaction.client.user.id)
-            and not _is_team_member(u, interaction.guild, team_role_id)
+            if u.id not in (caller_id, bot_user_id) and not _is_team_member(u, interaction.guild, team_role_id)
         ]
         if not selected_users:
             await interaction.respond("You cannot ban yourself, the bot, or team members.", ephemeral=True)
             return
-        channel: discord.VoiceChannel = interaction.channel
-        await channel.edit(
-            overwrites=await create_overwrite_from_select(
+
+        async with _get_channel_lock(channel.id):
+            overwrites = await create_overwrite_from_select(
                 channel=channel,
-                overwrite_items=selected_users,
+                overwrite_items=cast(list[discord.Role | discord.Member], selected_users),
                 banning=True,
-                bot=interaction.client,
+                bot=client,
             )
-        )
+            try:
+                await channel.edit(overwrites=overwrites)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await interaction.respond("Failed to update channel permissions.", ephemeral=True)
+                return
+
         for user in selected_users:
             if user in channel.members:
                 try:
                     await user.move_to(None, reason=f"Banned from {channel.name} by {interaction.user}")
-                except (discord.Forbidden, discord.HTTPException):
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                     pass
+
         await interaction.respond(
             f"Banned {'\n'.join([u.mention for u in selected_users])} from {channel.mention}.",
             ephemeral=True,
-            allowed_mentions=None,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
 
 class UnbanUser(ui.DesignerModal):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__(title="Unban User")
         self.add_item(
             ui.Label(
@@ -503,30 +597,46 @@ class UnbanUser(ui.DesignerModal):
             )
         )
 
-    async def callback(self, interaction: discord.Interaction):
-        label: ui.Label = self.children[0]
-        select: ui.Select = label.item
-        selected_user: list[discord.Member] = select.values
-        if not selected_user:
-            return  # this case can't happen since the field is required to be filled
-        channel: discord.VoiceChannel = interaction.channel
-        await channel.edit(
-            overwrites=await create_overwrite_from_select(
+    async def callback(self, interaction: discord.Interaction) -> None:
+        verified = await _verify_j2c_owner(interaction)
+        if verified is None:
+            return
+        channel, temp_voice = verified
+
+        label = cast(ui.Label, self.children[0])
+        select = cast(ui.Select, label.item)
+        selected_users = cast(list[discord.Member], list(select.values or []))
+        if not selected_users:
+            return
+
+        selected_users = [u for u in selected_users if u.id != temp_voice.owner_id]
+        if not selected_users:
+            await interaction.respond("You cannot unban the channel owner.", ephemeral=True)
+            return
+
+        client = cast(Bot, interaction.client)
+        async with _get_channel_lock(channel.id):
+            overwrites = await create_overwrite_from_select(
                 channel=channel,
-                overwrite_items=selected_user,
+                overwrite_items=cast(list[discord.Role | discord.Member], selected_users),
                 banning=False,
-                bot=interaction.client,
+                bot=client,
             )
-        )
+            try:
+                await channel.edit(overwrites=overwrites)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await interaction.respond("Failed to update channel permissions.", ephemeral=True)
+                return
+
         await interaction.respond(
-            f"Unbanned {'\n'.join([u.mention for u in selected_user])} from {channel.mention}.",
+            f"Unbanned {'\n'.join([u.mention for u in selected_users])} from {channel.mention}.",
             ephemeral=True,
-            allowed_mentions=None,
+            allowed_mentions=discord.AllowedMentions.none(),
         )
 
 
 class ChangeBitRate(ui.DesignerModal):
-    def __init__(self, max_bitrate_kbps: int):
+    def __init__(self, max_bitrate_kbps: int) -> None:
         super().__init__(title="Change Bitrate")
         self.add_item(
             ui.Label("Set the bitrate in KB/s").set_input_text(
@@ -535,40 +645,56 @@ class ChangeBitRate(ui.DesignerModal):
         )
         self.bit_multiplicator = 10**3
 
-    async def callback(self, interaction: discord.Interaction):
-        label: ui.Label = self.children[0]
-        component: ui.InputText = label.item
+    async def callback(self, interaction: discord.Interaction) -> None:
+        verified = await _verify_j2c_owner(interaction)
+        if verified is None:
+            return
+        channel, _ = verified
+
+        guild = interaction.guild
+        bitrate_limit = guild.bitrate_limit if guild is not None else 96_000
+        label = cast(ui.Label, self.children[0])
+        component = cast(ui.InputText, label.item)
         try:
-            if component.value is not None:
-                new_limit = int(component.value)
-                if not (
-                    8 * self.bit_multiplicator <= new_limit * self.bit_multiplicator <= interaction.guild.bitrate_limit
-                ):
-                    raise ValueError
-
-                await interaction.channel.edit(bitrate=new_limit * self.bit_multiplicator)
-                await interaction.respond(f"Changed bitrate to `{new_limit}`KB/s!", ephemeral=True)
-
+            if component.value is None:
+                raise ValueError
+            new_limit = int(component.value)
+            if not (8 * self.bit_multiplicator <= new_limit * self.bit_multiplicator <= bitrate_limit):
+                raise ValueError
         except ValueError:
             await interaction.respond(
-                f"Please only enter values between 8 and {int(interaction.guild.bitrate_limit / self.bit_multiplicator)}",
+                f"Please only enter values between 8 and {int(bitrate_limit / self.bit_multiplicator)}",
                 ephemeral=True,
             )
+            return
+
+        async with _get_channel_lock(channel.id):
+            try:
+                await channel.edit(bitrate=new_limit * self.bit_multiplicator)
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                await interaction.respond("Failed to update channel bitrate.", ephemeral=True)
+                return
+
+        await interaction.respond(f"Changed bitrate to `{new_limit}`KB/s!", ephemeral=True)
 
 
-async def reset_permission(interaction: discord.Interaction, channel: discord.VoiceChannel, current_join2create):
-    bot: Bot = interaction.client
-    derived_channel: discord.VoiceChannel | None = await bot.get_or_fetch(
-        discord.VoiceChannel, current_join2create.derived_channel
-    )
-    if derived_channel is None:
-        return await interaction.respond(
+async def reset_permission(
+    interaction: discord.Interaction,
+    channel: discord.VoiceChannel,
+    current_join2create: Join2CreateModel,
+) -> None:
+    bot = cast(Bot, interaction.client)
+    derived_channel = await bot.get_or_fetch(discord.VoiceChannel, current_join2create.derived_channel)
+    if not isinstance(derived_channel, discord.VoiceChannel):
+        await interaction.respond(
             "Couldn't find original join2create channel. Couldn't reset permissions!", ephemeral=True
         )
+        return
 
     owner: discord.Member | None = channel.guild.get_member(current_join2create.owner_id) if channel.guild else None
     if (
         owner is None
+        and interaction.user is not None
         and interaction.user.id == current_join2create.owner_id
         and isinstance(interaction.user, discord.Member)
     ):
@@ -579,35 +705,31 @@ async def reset_permission(interaction: discord.Interaction, channel: discord.Vo
         except (discord.NotFound, discord.HTTPException):
             owner = None
 
-    overwrites = await build_join2create_overwrites(
-        derived_overwrites=derived_channel.overwrites,
-        guild=channel.guild,
-        owner=owner,
-        bot=bot,
-    )
-    await channel.edit(overwrites=overwrites)
+    async with _get_channel_lock(channel.id):
+        overwrites = await build_join2create_overwrites(
+            derived_overwrites=dict(derived_channel.overwrites),
+            guild=channel.guild,
+            owner=owner,
+            bot=bot,
+        )
+        try:
+            await channel.edit(overwrites=overwrites)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            await interaction.respond("Failed to reset channel permissions.", ephemeral=True)
+            return
+
     await interaction.respond(f"Reset permissions to the permissions of {derived_channel.mention}", ephemeral=True)
 
 
 class VoiceBoard(ui.DesignerView):
-    """
-    Interactive view for voice channel owners to manage their temporary voice channel settings.
+    """Interactive view for voice channel owners to manage their temporary voice channel settings."""
 
-    Uses CallbackButtons with functools.partial to pass custom arguments (next_function) to the
-    _send_modal gate function. This allows a single validation gate to dispatch to different
-    modals based on which button was pressed.
-
-    Example:
-        Each button is created with partial(_send_modal, next_function="action_name") so when
-        clicked, _send_modal receives both the interaction and the action_name parameter.
-    """
-
-    def __init__(self, client: Bot, voice_owner: discord.Member | None = None):
+    def __init__(self, client: Bot, voice_owner: discord.Member | None = None) -> None:
         super().__init__(timeout=None)
         self.logger = CustomLogger("Join2Create/VoiceBoard", client.boot_time)
         self.voice_owner = voice_owner
 
-        container = ui.Container(color=client.user.color if client.user else discord.Color.blue())
+        container: ui.Container[Any] = ui.Container(color=client.user.color if client.user else discord.Color.blue())
         if self.voice_owner and self.voice_owner.display_avatar and self.voice_owner.display_avatar.url:
             container.add_section(
                 ui.TextDisplay(
@@ -620,8 +742,6 @@ class VoiceBoard(ui.DesignerView):
         else:
             container.add_text("## Voice Board\nHere can the owner change settings for this channel.")
 
-        # User Limit Button: Uses partial to pass "set_user_limit" as next_function parameter
-        # When clicked, _send_modal will validate the user, then dispatch to SetUserLimit modal
         limit = CallbackButton(
             label="Set User Limit",
             style=discord.ButtonStyle.blurple,
@@ -689,91 +809,112 @@ class VoiceBoard(ui.DesignerView):
 
 
 class Join2Create(commands.Cog):
-    def __init__(self, client):
+    def __init__(self, client: Bot) -> None:
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
         self.join2create_repo = Join2CreateRepository(self.client.db.session_maker)
-        with open("assets/suffix.json") as f:
-            self.status = json.load(f)
-            self.suffixes = [*self.status]
+        with open("assets/suffix.json", encoding="utf-8") as file_obj:
+            self.status: dict[str, dict[str, Any]] = json.load(file_obj)
+            self.suffixes: list[str] = [*self.status]
 
-    async def _handle_join(self, member: discord.Member, trigger_channel: discord.VoiceChannel):
+    async def _safe_delete_channel(self, channel: discord.VoiceChannel, reason: str) -> None:
+        try:
+            await channel.delete(reason=reason)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            self.logger.warning(f"Failed to delete voice channel {channel.id} ({reason}): {exc}")
+        finally:
+            _channel_locks.pop(channel.id, None)
+
+    async def _handle_join(self, member: discord.Member, trigger_channel: discord.VoiceChannel) -> None:
         join2create_setting = await self.client.db.get_setting(
             setting=SettingsEnum.Join2CreateChannel, guild=member.guild
         )
         if not isinstance(join2create_setting, Settings) or trigger_channel.id != join2create_setting.value:
             return
 
+        if not self.suffixes:
+            self.logger.error("No channel suffixes configured in assets/suffix.json")
+            return
+
         channel_name = choice(self.suffixes)
         member_name = member.display_name
-        if member_name[-1].lower() != "s" and self.status[channel_name]["s_flag"]:
+        if member_name and member_name[-1].lower() != "s" and self.status[channel_name].get("s_flag"):
             member_name += "s"
 
         overwrites = await build_join2create_overwrites(
-            derived_overwrites=trigger_channel.overwrites,
+            derived_overwrites=dict(trigger_channel.overwrites),
             guild=member.guild,
             owner=member,
             bot=self.client,
         )
 
         try:
-            channel = await trigger_channel.category.create_voice_channel(
+            channel = await member.guild.create_voice_channel(
                 name=f"{member_name}{channel_name}",
+                category=trigger_channel.category,
                 user_limit=25,
                 reason="Join2Create",
                 overwrites=overwrites,
             )
-        except (discord.Forbidden, discord.HTTPException, discord.InvalidArgument) as e:
-            self.logger.error(e)
+        except (discord.Forbidden, discord.HTTPException, discord.InvalidArgument) as exc:
+            self.logger.error(f"Failed to create J2C channel: {exc}")
             return
 
-        if self.status[channel_name]["status"]:
-            status = choice(self.status[channel_name]["status"])
-            await channel.set_status(status=status, reason="Join2Create")
+        if self.status[channel_name].get("status"):
+            status_text = choice(self.status[channel_name]["status"])
+            try:
+                await channel.set_status(status=status_text, reason="Join2Create")
+            except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+                self.logger.warning(f"Couldn't set voice channel status for {channel.id}: {exc}")
 
         check = await self.join2create_repo.create(channel, member, derived_channel=trigger_channel)
         if not check:
-            await channel.delete(reason="Join2Create-Failed")
+            await self._safe_delete_channel(channel, reason="Join2Create-Failed")
             self.logger.error("Database entry for temp voice channel could not be created")
             return
+
         self.logger.debug(f"{member.name} created {channel.name} in {member.guild}")
         try:
             await member.move_to(channel)
-        except (discord.Forbidden, discord.HTTPException) as e:
-            self.logger.error(f"Couldn't move member | {e}")
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            self.logger.error(f"Couldn't move member | {exc}")
+            await self.join2create_repo.delete(channel)
+            await self._safe_delete_channel(channel, reason="Join2Create-MoveFailed")
             return
-        await channel.send(view=VoiceBoard(client=self.client, voice_owner=member))
 
-    async def _handle_leave(self, member: discord.Member, channel: discord.VoiceChannel):
-        if await self.join2create_repo.get(channel):
-            if len([m for m in channel.members if not m.bot]) == 0:
-                await self.join2create_repo.delete(channel)
-                self.logger.debug(f"{channel.name} was deleted on {member.guild}")
-                await channel.delete(reason="Join2Delete")
+        try:
+            await channel.send(view=VoiceBoard(client=self.client, voice_owner=member))
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            self.logger.warning(f"Couldn't send VoiceBoard to {channel.id}: {exc}")
+
+    async def _handle_leave(self, member: discord.Member, channel: discord.VoiceChannel) -> None:
+        async with _get_channel_lock(channel.id):
+            if await self.join2create_repo.get(channel):
+                if len([m for m in channel.members if not m.bot]) == 0:
+                    await self.join2create_repo.delete(channel)
+                    self.logger.debug(f"{channel.name} was deleted on {member.guild}")
+                    await self._safe_delete_channel(channel, reason="Join2Delete")
 
     @commands.Cog.listener("on_voice_state_update")
-    async def on_join2create(self, member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
-        """
-        Checks if a person joins a dedicated voice channel. If so creates a new voice channel and moves the person to it
-        Creates a new database entry for the new voice channel and deletes it if everyone left it.
-
-        Args:
-            member (discord.Member): member who updated his voice state
-            before (discord.VoiceState): members voice state before
-            after (discord.VoiceState): members voice state after
-        """
+    async def on_join2create(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        """Creates a temporary voice channel on trigger join and deletes it when empty."""
         if before.channel == after.channel:
             return
-        if after.channel is not None:
+        if isinstance(after.channel, discord.VoiceChannel):
             await self._handle_join(member, after.channel)
-        if before.channel is not None:
+        if isinstance(before.channel, discord.VoiceChannel):
             await self._handle_leave(member, before.channel)
 
     @commands.Cog.listener("on_ready", once=True)
-    async def on_ready(self):
+    async def on_ready(self) -> None:
         self.client.add_view(VoiceBoard(client=self.client))
         self.logger.info("Added persistent view for VoiceBoard")
 
 
-def setup(client: Bot):
+def setup(client: Bot) -> None:
     client.add_cog(Join2Create(client))

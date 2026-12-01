@@ -12,5 +12,5 @@ class EnabledCommands(Base):
     command_name: Mapped[str] = mapped_column(String, primary_key=True)
     enabled: Mapped[bool] = mapped_column(Boolean)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<EnabledCommands(guild_id={self.guild_id}, command_name={self.command_name}, enabled={self.enabled})>"

@@ -14,7 +14,7 @@ class BotStatus(Base):
     activity_name: Mapped[str | None] = mapped_column(String, nullable=True)
     is_active: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return (
             f"<BotStatus(status={self.status}, activity_type={self.activity_type}, activity_name={self.activity_name})>"
         )
