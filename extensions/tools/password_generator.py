@@ -1,4 +1,4 @@
-import random
+import secrets
 import string
 
 import discord
@@ -7,9 +7,12 @@ from discord.utils import escape_markdown
 
 from utils import Bot, CustomLogger
 
+MIN_PASSWORD_LENGTH = 1
+MAX_PASSWORD_LENGTH = 512
+
 
 class PasswordSelector(discord.ui.Select):
-    def __init__(self, length: int):
+    def __init__(self, length: int) -> None:
         self.length = length
         options = [
             discord.SelectOption(
@@ -24,34 +27,45 @@ class PasswordSelector(discord.ui.Select):
             ),
         ]
         super().__init__(
-            options=options, min_values=1, max_values=4, placeholder="Select all elements you password should contain!"
+            options=options,
+            min_values=1,
+            max_values=4,
+            placeholder="Select all elements your password should contain!",
         )
 
-    async def callback(self, interaction: discord.Interaction):
+    async def callback(self, interaction: discord.Interaction) -> None:
+        selected = self.values or []
         choices = ""
-        if "uppercase" in self.values:
+        if "uppercase" in selected:
             choices += string.ascii_uppercase
-        if "lowercase" in self.values:
+        if "lowercase" in selected:
             choices += string.ascii_lowercase
-        if "numbers" in self.values:
+        if "numbers" in selected:
             choices += string.digits
-        if "punctuation" in self.values:
+        if "punctuation" in selected:
             choices += string.punctuation
-        pw = "".join(random.choice(choices) for _ in range(self.length))
+
+        if not choices:
+            await interaction.response.send_message(
+                "Please select at least one character set.",
+                ephemeral=True,
+            )
+            return
+
+        length = max(MIN_PASSWORD_LENGTH, min(self.length, MAX_PASSWORD_LENGTH))
+        pw = "".join(secrets.choice(choices) for _ in range(length))
         await interaction.response.send_message(escape_markdown(pw), ephemeral=True)
 
 
 class PasswordView(discord.ui.View):
-    def __init__(self, length: int):
+    def __init__(self, length: int) -> None:
         self.length = length
-        super().__init__()
-        self.disable_on_timeout = True
-        self.timeout = 30
+        super().__init__(timeout=30, disable_on_timeout=True)
         self.add_item(PasswordSelector(length=self.length))
 
 
 class PasswordGenerator(commands.Cog):
-    def __init__(self, client):
+    def __init__(self, client: Bot) -> None:
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
 
@@ -69,16 +83,23 @@ class PasswordGenerator(commands.Cog):
         default=16,
         required=False,
         type=discord.SlashCommandOptionType.integer,
-        max_value=1024,
+        min_value=MIN_PASSWORD_LENGTH,
+        max_value=MAX_PASSWORD_LENGTH,
         description="The length of the generated password.",
         parameter_name="length",
     )
-    async def generate_password(self, ctx: discord.ApplicationContext, length: int):
+    async def generate_password(self, ctx: discord.ApplicationContext, length: int) -> None:
+        if length < MIN_PASSWORD_LENGTH or length > MAX_PASSWORD_LENGTH:
+            await ctx.response.send_message(
+                f"Password length must be between {MIN_PASSWORD_LENGTH} and {MAX_PASSWORD_LENGTH}.",
+                ephemeral=True,
+            )
+            return
         view = PasswordView(length=length)
         await ctx.response.send_message(
-            "Please select all elements you password should contain!", ephemeral=True, view=view
+            "Please select all elements your password should contain!", ephemeral=True, view=view
         )
 
 
-def setup(client):
+def setup(client: Bot) -> None:
     client.add_cog(PasswordGenerator(client))

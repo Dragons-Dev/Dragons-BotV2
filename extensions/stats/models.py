@@ -11,11 +11,11 @@ __all__ = ["UserStats"]
 class UserStats(Base):
     __tablename__ = "userstats"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    stat_type: Mapped[str] = mapped_column(String, nullable=False)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    stat_type: Mapped[str] = mapped_column(String, nullable=False, index=True)
     value: Mapped[int] = mapped_column(Integer, default=0)
-    day: Mapped[date] = mapped_column(Date, default=date.today, nullable=False)
+    day: Mapped[date] = mapped_column(Date, default=date.today, nullable=False, index=True)
 
     __table_args__ = (
         # Prevents duplicate entries for the same day and user

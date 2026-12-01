@@ -1,5 +1,8 @@
+from collections import defaultdict
+from collections.abc import Sequence
 from datetime import datetime
 import typing as t
+import uuid
 
 import discord
 from sqlalchemy import delete, select
@@ -13,13 +16,47 @@ from utils.orm_database.repository import BaseRepository
 
 from .models import ConfirmationDB, Events
 
-__all__ = ["EventRepository"]
+__all__ = ["EventRepository", "GuildEvent"]
+
+
+class GuildEvent(Event):
+    """Event domain object carrying guild_id isolation and integer guest IDs."""
+
+    invites: list[int]  # type: ignore[assignment]
+    guild_id: int
+
+    def __init__(
+        self,
+        *,
+        id: str,
+        host: int,
+        name: str,
+        time: datetime,
+        invites: list[int],
+        mode: str,
+        guild_id: int = 0,
+    ) -> None:
+        super().__init__(
+            id=id,
+            host=host,
+            name=name,
+            time=time,
+            invites=invites,  # type: ignore[arg-type]
+            mode=mode,
+        )
+        self.guild_id = guild_id
+
+    def __repr__(self) -> str:
+        return (
+            f"<GuildEvent(id={self.id}, guild_id={self.guild_id}, host={self.host}, "
+            f"name={self.name}, time={self.time}, invites={self.invites}, mode={self.mode})>"
+        )
 
 
 class EventRepository(BaseRepository):
     """Repository for Event and Confirmation operations."""
 
-    def __init__(self, session_maker: async_sessionmaker[AsyncSession], logger: CustomLogger | None = None):
+    def __init__(self, session_maker: async_sessionmaker[AsyncSession], logger: CustomLogger | None = None) -> None:
         super().__init__(session_maker)
         self.logger = logger
 
@@ -35,14 +72,7 @@ class EventRepository(BaseRepository):
         self, *, event_id: str, guest: int, confirmation: bool | None, reminders: list[int]
     ) -> None:
         """
-        Creates a new confirmation for an event
-        Args:
-            event_id: Unique id for every event.
-            guest: User id of the invited guest.
-            confirmation: The guests respond (None if pending)
-            reminders: when the guest will be reminded before the event
-
-        Returns: None
+        Creates a new confirmation for an event.
         """
         async with self.session() as session:
             reminders_db = ",".join(map(str, reminders))
@@ -55,14 +85,7 @@ class EventRepository(BaseRepository):
         self, *, event_id: str, guest: int, confirmation: bool | None = None, reminders: list[int] | None = None
     ) -> bool:
         """
-        Updates a confirmation for an event
-        Args:
-            event_id: Unique id for every event.
-            guest: User id of the invited guest.
-            confirmation: The guests respond (None if pending)
-            reminders: when the guest will be reminded before the event
-
-        Returns: bool
+        Updates a confirmation for an event.
         """
         try:
             async with self.session() as session:
@@ -73,8 +96,9 @@ class EventRepository(BaseRepository):
                     confirmation_obj.confirmation = confirmation
                 if reminders is not None:
                     confirmation_obj.reminders = ",".join(map(str, reminders))
+                stored_reminders = confirmation_obj.reminders
             self._log_info(
-                f"Confirmation for {event_id} and user {guest} updated to {confirmation} and/or reminders to {confirmation_obj.reminders}"
+                f"Confirmation for {event_id} and user {guest} updated to {confirmation} and/or reminders to {stored_reminders}"
             )
             return True
         except SQLAlchemyError:
@@ -82,12 +106,7 @@ class EventRepository(BaseRepository):
 
     async def get_confirmation_for_event_and_user(self, *, event_id: str, guest: int) -> Confirmation | None:
         """
-        Gets the confirmation for a user invited to the event
-        Args:
-            event_id: ID of the event
-            guest: ID of the user
-
-        Returns: The confirmation for this event and that user
+        Gets the confirmation for a user invited to the event.
         """
         async with self.session() as session:
             confirm: ConfirmationDB | None = await session.get(ConfirmationDB, (event_id, guest))
@@ -104,11 +123,7 @@ class EventRepository(BaseRepository):
 
     async def get_confirmations_for_event(self, *, event_id: str) -> list[int]:
         """
-        Gets all user that accepted the invitation for the event
-        Args:
-            event_id: ID of the event
-
-        Returns: List of all users that accepted the invitation
+        Gets all users that accepted the invitation for the event.
         """
         async with self.session() as session:
             query = select(ConfirmationDB.user_id).where(
@@ -119,36 +134,29 @@ class EventRepository(BaseRepository):
 
     async def get_complete_confirmations_for_event(self, *, event_id: str) -> list[Confirmation]:
         """
-        Gets all user that accepted the invitation for the event
-        Args:
-            event_id: ID of the event
-
-        Returns: List of all confirmations that accepted the invitation
+        Gets all confirmations that accepted the invitation for the event.
         """
         async with self.session() as session:
             query = select(ConfirmationDB).where(
                 ConfirmationDB.event_id == event_id, ConfirmationDB.confirmation.is_(True)
             )
             confirmations = (await session.execute(query)).scalars().all()
-            res = []
+            res: list[Confirmation] = []
             for confirmation in confirmations:
                 reminders = [] if confirmation.reminders == "" else list(map(int, confirmation.reminders.split(",")))
-                new_conf = Confirmation(
-                    event_id=confirmation.event_id,
-                    guest=confirmation.user_id,
-                    confirmation=confirmation.confirmation,
-                    reminders=reminders,
+                res.append(
+                    Confirmation(
+                        event_id=confirmation.event_id,
+                        guest=confirmation.user_id,
+                        confirmation=confirmation.confirmation,
+                        reminders=reminders,
+                    )
                 )
-                res.append(new_conf)
             return res
 
     async def get_all_confirmations_for_event(self, *, event_id: str) -> list[int]:
         """
-        Gets all user that were invited to the event
-        Args:
-            event_id: ID of the event
-
-        Returns: List of all users that were invited
+        Gets all users that were invited to the event.
         """
         async with self.session() as session:
             query = select(ConfirmationDB.user_id).where(ConfirmationDB.event_id == event_id)
@@ -157,11 +165,7 @@ class EventRepository(BaseRepository):
 
     async def delete_confirmation_of_event(self, event_id: str) -> bool:
         """
-        Deletes all confirmation that are linked to the given event id
-        Args:
-            event_id: Unique id for every event.
-
-        Returns: Bool if everything was deleted
+        Deletes all confirmations that are linked to the given event id.
         """
         try:
             async with self.session() as session:
@@ -177,68 +181,90 @@ class EventRepository(BaseRepository):
         host: int,
         name: str,
         time: datetime,
-        invites: list[discord.User],
+        invites: Sequence[discord.User | discord.Member],
         mode: t.Literal["OPEN", "CLOSED", "INVITE_ONLY"],
+        guild_id: int = 0,
     ) -> str:
         """
-        Creates a new event
-        Args:
-            host: User id of the host of the event.
-            name: Name of the event.
-            time: Time when the event happens.
-            invites: List of invited Discord users.
-            mode: Whether the event is open, closed or invite only
-
-        Returns: The id to identify the event.
+        Creates a new event scoped to guild_id.
         """
-        event_id = str(host) + str(datetime.now(tz=SERVER_TZ))
+        event_id = f"{host}{datetime.now(tz=SERVER_TZ)}-{uuid.uuid4().hex[:6]}"
         async with self.session() as session:
-            session.add(Events(id=str(event_id), host=int(host), name=str(name), time=time, mode=mode))
+            session.add(
+                Events(
+                    id=event_id,
+                    guild_id=int(guild_id),
+                    host=int(host),
+                    name=str(name),
+                    time=time,
+                    mode=mode,
+                )
+            )
             await session.flush()
             for invite in invites:
                 session.add(ConfirmationDB(event_id=event_id, user_id=invite.id, confirmation=None, reminders="0"))
         self._log_info(f"Event created {event_id}")
         return event_id
 
-    async def get_event_by_id(self, id: str) -> Event | None:
+    async def get_event_by_id(self, id: str, guild_id: int | None = None) -> GuildEvent | None:
         """
-        Gets an event by an id
+        Gets an event by ID, optionally verifying it belongs to guild_id.
         """
         async with self.session() as session:
             event = await session.get(Events, id)
-            users = await self.get_confirmations_for_event(event_id=id)
-        if event is None:
-            self._log_error(f"Event not found by id {id}")
-            return None
-        return Event(
-            id=event.id,
-            host=event.host,
-            name=event.name,
-            time=event.time,
-            invites=users,
-            mode=event.mode,
-        )
-
-    async def get_events(self) -> list[Event]:
-        """
-        Gets all events
-        """
-        async with self.session() as session:
-            query = select(Events)
-            events = (await session.execute(query)).scalars().all()
-        result_events = []
-        for event in events:
-            users = await self.get_confirmations_for_event(event_id=event.id)
-            event_data = Event(
+            if event is None:
+                self._log_error(f"Event not found by id {id}")
+                return None
+            if guild_id is not None and event.guild_id != guild_id:
+                return None
+            query = select(ConfirmationDB.user_id).where(
+                ConfirmationDB.event_id == id, ConfirmationDB.confirmation.is_(True)
+            )
+            users = list((await session.execute(query)).scalars().all())
+            return GuildEvent(
                 id=event.id,
+                guild_id=event.guild_id,
                 host=event.host,
                 name=event.name,
                 time=event.time,
                 invites=users,
                 mode=event.mode,
             )
-            result_events.append(event_data)
-        return result_events
+
+    async def get_events(self, guild_id: int | None = None) -> list[GuildEvent]:
+        """
+        Gets all events (optionally filtered by guild_id) without N+1 queries.
+        """
+        async with self.session() as session:
+            query = select(Events)
+            if guild_id is not None:
+                query = query.where(Events.guild_id == guild_id)
+            events = list((await session.execute(query)).scalars().all())
+            if not events:
+                return []
+
+            event_ids = [ev.id for ev in events]
+            conf_query = select(ConfirmationDB.event_id, ConfirmationDB.user_id).where(
+                ConfirmationDB.event_id.in_(event_ids),
+                ConfirmationDB.confirmation.is_(True),
+            )
+            conf_rows = (await session.execute(conf_query)).all()
+            invites_by_event: dict[str, list[int]] = defaultdict(list)
+            for ev_id, user_id in conf_rows:
+                invites_by_event[ev_id].append(user_id)
+
+            return [
+                GuildEvent(
+                    id=event.id,
+                    guild_id=event.guild_id,
+                    host=event.host,
+                    name=event.name,
+                    time=event.time,
+                    invites=invites_by_event[event.id],
+                    mode=event.mode,
+                )
+                for event in events
+            ]
 
     @staticmethod
     def _apply_event_updates(
@@ -262,22 +288,17 @@ class EventRepository(BaseRepository):
         name: str | None = None,
         time: datetime | None = None,
         mode: str | None = None,
+        guild_id: int | None = None,
     ) -> bool:
         """
-        Updates an event
-        Args:
-            id: Unique id for an event.
-            host: User id of the host of the event.
-            name: Name of the event.
-            time: Time when the event happens.
-            mode: Whether the event is open, closed or invite only
-
-        Returns: Bool whether update succeeded.
+        Updates an event.
         """
         try:
             async with self.session() as session:
                 event = await session.get(Events, id)
                 if event is None:
+                    return False
+                if guild_id is not None and event.guild_id != guild_id:
                     return False
                 self._apply_event_updates(event, host=host, name=name, time=time, mode=mode)
             self._log_info(f"Event {id} updated")
@@ -285,9 +306,14 @@ class EventRepository(BaseRepository):
         except SQLAlchemyError:
             return False
 
-    async def delete_event(self, id: str) -> bool:
+    async def delete_event(self, id: str, guild_id: int | None = None) -> bool:
         try:
             async with self.session() as session:
+                event = await session.get(Events, id)
+                if event is None:
+                    return False
+                if guild_id is not None and event.guild_id != guild_id:
+                    return False
                 await session.execute(delete(ConfirmationDB).where(ConfirmationDB.event_id == id))
                 await session.execute(delete(Events).where(Events.id == id))
             self._log_info(f"Deleted all confirmations for event: {id}")

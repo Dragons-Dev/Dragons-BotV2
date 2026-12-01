@@ -1,8 +1,11 @@
 from collections.abc import Sequence
 from datetime import date, timedelta
+import typing as t
 
 import discord
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, delete, func, select, update
+from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import IntegrityError
 
 from utils.enums import StatTypeEnum
 from utils.orm_database.repository import BaseRepository
@@ -19,16 +22,17 @@ class UserStatsRepository(BaseRepository):
         self, user: discord.User | discord.Member, stat_type: StatTypeEnum, value: int, guild: discord.Guild
     ) -> None:
         """
-        Upsert a stat for the user. Automatically creates a new date if necessary.
+        Atomically upsert a stat for the user. Automatically creates a new date row if necessary.
         :param user: the user to upsert the stat for
         :param stat_type: the Stat type to update
-        :param value: the value to update
+        :param value: the value to add
         :param guild: the guild associated with the stat
         :return: ``None``
         """
         today = date.today()
-        async with self.session() as session:
-            query = select(UserStats).where(
+        update_stmt = (
+            update(UserStats)
+            .where(
                 and_(
                     UserStats.user_id == user.id,
                     UserStats.stat_type == stat_type.value,
@@ -36,18 +40,26 @@ class UserStatsRepository(BaseRepository):
                     UserStats.day == today,
                 )
             )
-            result: UserStats | None = (await session.execute(query)).scalar_one_or_none()
-            if result is None:
-                new_stat = UserStats(
-                    user_id=user.id,
-                    stat_type=stat_type.value,
-                    value=value,
-                    guild_id=guild.id,
-                    day=today,
-                )
-                session.add(new_stat)
-            else:
-                result.value += value
+            .values(value=UserStats.value + value)
+        )
+        async with self.session() as session:
+            result = t.cast(CursorResult[t.Any], await session.execute(update_stmt))
+            if result.rowcount and result.rowcount > 0:
+                return
+
+            try:
+                async with session.begin_nested():
+                    session.add(
+                        UserStats(
+                            user_id=user.id,
+                            stat_type=stat_type.value,
+                            value=value,
+                            guild_id=guild.id,
+                            day=today,
+                        )
+                    )
+            except IntegrityError:
+                await session.execute(update_stmt)
 
     async def get_user_stat_days(
         self, user: discord.User | discord.Member, stat_type: StatTypeEnum, guild: discord.Guild, days_back: int
@@ -100,34 +112,19 @@ class UserStatsRepository(BaseRepository):
         self, user: discord.User | discord.Member | None, stat_type: StatTypeEnum, guild: discord.Guild | None
     ) -> None:
         """
-        Deletes all stats of a user for a specific stat type and guild.
+        Bulk-deletes all stats of a user for a specific stat type and/or guild.
         :param user: the User to delete the stats for
         :param stat_type: the type of stat to delete
         :param guild: the specific guild to delete the stats for
         :return: ``None``
         """
+        conditions = [UserStats.stat_type == stat_type.value]
+        if user is not None:
+            conditions.append(UserStats.user_id == user.id)
+        if guild is not None:
+            conditions.append(UserStats.guild_id == guild.id)
+        if len(conditions) == 1:
+            return
+
         async with self.session() as session:
-            if user and guild:
-                query = select(UserStats).where(
-                    and_(
-                        UserStats.user_id == user.id,
-                        UserStats.stat_type == stat_type.value,
-                        UserStats.guild_id == guild.id,
-                    )
-                )
-            elif user and not guild:
-                query = select(UserStats).where(
-                    and_(
-                        UserStats.user_id == user.id,
-                        UserStats.stat_type == stat_type.value,
-                    )
-                )
-            elif not user and guild:
-                query = select(UserStats).where(
-                    and_(UserStats.stat_type == stat_type.value, UserStats.guild_id == guild.id)
-                )
-            else:
-                return
-            result = (await session.execute(query)).scalars().all()
-            for stat in result:
-                await session.delete(stat)
+            await session.execute(delete(UserStats).where(and_(*conditions)))

@@ -39,7 +39,7 @@ nato_alphabet = {
 
 
 class NatoTranslator(commands.Cog):
-    def __init__(self, client):
+    def __init__(self, client: Bot) -> None:
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
 
@@ -52,38 +52,50 @@ class NatoTranslator(commands.Cog):
             discord.InteractionContextType.private_channel,
         },
     )
+    @discord.option(
+        "input",
+        input_type=str,
+        description="The word or sentence you want to translate into Nato Alphabet.",
+        parameter_name="text",
+    )
     async def nato_translator(
         self,
         ctx: discord.ApplicationContext,
-        input: discord.Option(  # type: ignore
-            input_type=str, name="input", description="The word or sentence you want to translate into Nato Alphabet."
-        ),
-    ):
+        text: str,
+    ) -> None:
         """
         Takes an input from the command and translates every single letter to the nato alphabet. Ignores numbers and
         unknown characters. If the output is longer than 2000 Characters long it's sent back as a file else as embed.
         """
-        output = []
-        for letter in input:
-            try:
-                if letter.isdigit():
-                    output.append(letter)
-                elif letter == " ":
-                    output.append("|")
+        output: list[str] = []
+        for letter in text:
+            if letter.isdigit():
+                output.append(letter)
+            elif letter == " ":
+                output.append("|")
+            else:
+                translated = nato_alphabet.get(letter.lower())
+                if translated is not None:
+                    output.append(translated)
                 else:
-                    output.append(nato_alphabet[letter.lower()])
-            except KeyError:
-                self.logger.warning(f"{letter} is not supported in NATO ALPHABET")
+                    self.logger.debug(f"{letter!r} is not supported in NATO ALPHABET")
+
         out = " ".join(output)
+        if not out:
+            await ctx.response.send_message(
+                "No translatable characters were found in your input.",
+                ephemeral=True,
+            )
+            return
+
         em = discord.Embed(description=out)
-        if not len(em) > 2000:
+        if len(em) <= 2000:
             await ctx.response.send_message("There you go!", embed=em, ephemeral=True)
         else:
-            temp = io.StringIO(out)
-            file = discord.File(fp=temp, filename="output.txt")
-            await ctx.response.send_message("There you go!", file=file, ephemeral=True)
-            temp.close()
+            with io.BytesIO(out.encode("utf-8")) as temp:
+                file = discord.File(fp=temp, filename="output.txt")
+                await ctx.response.send_message("There you go!", file=file, ephemeral=True)
 
 
-def setup(client):
+def setup(client: Bot) -> None:
     client.add_cog(NatoTranslator(client))
