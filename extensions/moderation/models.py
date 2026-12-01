@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import UTC, datetime
 
 from sqlalchemy import BigInteger, Boolean, DateTime, Integer, LargeBinary, String, Text
 from sqlalchemy.orm import Mapped, mapped_column
@@ -8,28 +8,32 @@ from utils.orm_database.models import Base
 __all__ = ["ArchivedTranscript", "CachedAttachment", "Infractions", "Modmail"]
 
 
+def _utcnow_naive() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
+
+
 class Infractions(Base):
     __tablename__ = "infractions"
     case_id: Mapped[int] = mapped_column(Integer, autoincrement=True, primary_key=True)
-    user_id: Mapped[int] = mapped_column(BigInteger)
+    user_id: Mapped[int] = mapped_column(BigInteger, index=True)
     infraction: Mapped[str] = mapped_column(String)
     reason: Mapped[str] = mapped_column(String)
     date: Mapped[datetime] = mapped_column(DateTime)
-    guild: Mapped[int] = mapped_column(BigInteger)
+    guild: Mapped[int] = mapped_column(BigInteger, index=True)
 
-    def __repr__(self):
+    def __repr__(self) -> str:
         return f"<Infractions(id={self.case_id}, user_id={self.user_id}, infraction={self.infraction}, reason={self.reason}, date={self.date}, guild={self.guild})>"
 
-    def __len__(self):
+    def __len__(self) -> int:
         return 1
 
 
 class Modmail(Base):
     __tablename__ = "modmail"
     uuid: Mapped[str] = mapped_column(String, primary_key=True)
-    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, default=None)
+    user_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True, index=True)
+    guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    thread_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, unique=True, index=True, default=None)
     anon: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     def __repr__(self) -> str:
@@ -42,12 +46,13 @@ class Modmail(Base):
 class CachedAttachment(Base):
     __tablename__ = "cached_attachments"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    attachment_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    message_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    attachment_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     filename: Mapped[str] = mapped_column(String, nullable=False)
     content_type: Mapped[str] = mapped_column(String, default="application/octet-stream", nullable=False)
     data: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, nullable=False, index=True)
 
     def __repr__(self) -> str:
         return (
@@ -59,12 +64,12 @@ class CachedAttachment(Base):
 class ArchivedTranscript(Base):
     __tablename__ = "archived_transcripts"
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
-    guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    guild_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
+    channel_id: Mapped[int] = mapped_column(BigInteger, nullable=False, index=True)
     channel_name: Mapped[str] = mapped_column(String, nullable=False)
     exported_by: Mapped[int] = mapped_column(BigInteger, nullable=False)
     html_content: Mapped[str] = mapped_column(Text, nullable=False)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.now, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=_utcnow_naive, nullable=False, index=True)
 
     def __repr__(self) -> str:
         return (

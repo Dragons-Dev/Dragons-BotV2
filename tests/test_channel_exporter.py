@@ -1,21 +1,26 @@
 import base64
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import chat_exporter
 import discord
+from sqlalchemy import inspect, text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from extensions.moderation.channel_exporter import (
     ChannelExporter,
     DatabaseAttachmentHandler,
     export_and_archive_channel,
+    sanitize_content_type,
+    sanitize_filename,
     setup,
 )
 from extensions.moderation.models import CachedAttachment
-from extensions.moderation.repository import ChannelExporterRepository
+from extensions.moderation.repository import ChannelExporterRepository, ModmailRepository
+from migrations.v3_3_0_moderation_indexes import migrate as migrate_v3_3_0
 from utils.orm_database import Base, ORMDataBase
 
 
@@ -40,6 +45,8 @@ class TestChannelExporterRepository(unittest.IsolatedAsyncioTestCase):
             content_type="image/png",
             data=b"test-bytes",
         )
+        self.assertIsNotNone(saved)
+        assert saved is not None
         self.assertIsNotNone(saved.id)
         self.assertEqual(saved.channel_id, 100)
         self.assertEqual(saved.message_id, 200)
@@ -134,6 +141,169 @@ class TestChannelExporterRepository(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(limited), 1)
         self.assertEqual(limited[0].channel_name, "modmail-user-2")
 
+    async def test_save_attachment_enforces_cumulative_channel_byte_limit(self):
+        saved1 = await self.repo.save_attachment(
+            channel_id=100,
+            message_id=200,
+            attachment_id=300,
+            filename="a.bin",
+            content_type="application/octet-stream",
+            data=b"x" * 60,
+            max_channel_bytes=100,
+        )
+        self.assertIsNotNone(saved1)
+        self.assertEqual(await self.repo.get_channel_attachments_size(100), 60)
+
+        # Exceeding the 100-byte channel cap returns None and does not store
+        saved2 = await self.repo.save_attachment(
+            channel_id=100,
+            message_id=201,
+            attachment_id=301,
+            filename="b.bin",
+            content_type="application/octet-stream",
+            data=b"y" * 50,
+            max_channel_bytes=100,
+        )
+        self.assertIsNone(saved2)
+        self.assertEqual(len(await self.repo.get_channel_attachments(100)), 1)
+
+        # Another channel still has its own budget
+        saved_other = await self.repo.save_attachment(
+            channel_id=101,
+            message_id=202,
+            attachment_id=302,
+            filename="c.bin",
+            content_type="application/octet-stream",
+            data=b"z" * 80,
+            max_channel_bytes=100,
+        )
+        self.assertIsNotNone(saved_other)
+
+    async def test_delete_orphaned_attachments(self):
+        modmail_repo = ModmailRepository(self.session_maker)
+        await modmail_repo.create_modmail(
+            user=SimpleNamespace(id=1),  # type: ignore[arg-type]
+            guild=SimpleNamespace(id=2),  # type: ignore[arg-type]
+            uuid="active-uuid",
+            anonymous=False,
+            thread_id=500,
+        )
+
+        # Save attachments: active thread (old), orphaned thread (old), orphaned thread (recent)
+        old_time = (datetime.now(UTC) - timedelta(days=10)).replace(tzinfo=None)
+        recent_time = (datetime.now(UTC) - timedelta(hours=1)).replace(tzinfo=None)
+        async with self.session_maker() as session:
+            session.add_all(
+                [
+                    CachedAttachment(
+                        channel_id=500,
+                        message_id=1,
+                        attachment_id=1,
+                        filename="active.png",
+                        content_type="image/png",
+                        data=b"123",
+                        created_at=old_time,
+                    ),
+                    CachedAttachment(
+                        channel_id=600,
+                        message_id=2,
+                        attachment_id=2,
+                        filename="orphan_old.png",
+                        content_type="image/png",
+                        data=b"123",
+                        created_at=old_time,
+                    ),
+                    CachedAttachment(
+                        channel_id=601,
+                        message_id=3,
+                        attachment_id=3,
+                        filename="orphan_recent.png",
+                        content_type="image/png",
+                        data=b"123",
+                        created_at=recent_time,
+                    ),
+                ]
+            )
+            await session.commit()
+
+        deleted = await self.repo.delete_orphaned_attachments(datetime.now(UTC) - timedelta(days=7))
+        self.assertEqual(deleted, 1)
+        self.assertEqual(len(await self.repo.get_channel_attachments(500)), 1)
+        self.assertEqual(len(await self.repo.get_channel_attachments(600)), 0)
+        self.assertEqual(len(await self.repo.get_channel_attachments(601)), 1)
+
+    async def test_migration_v3_3_0_adds_indexes_created_at_and_uniqueness_idempotently(self):
+        legacy_engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+        try:
+            async with legacy_engine.begin() as conn:
+                await conn.execute(
+                    text(
+                        "CREATE TABLE infractions ("
+                        "case_id INTEGER PRIMARY KEY AUTOINCREMENT, user_id BIGINT, "
+                        "infraction VARCHAR, reason VARCHAR, date TIMESTAMP, guild BIGINT)"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "CREATE TABLE modmail ("
+                        "uuid VARCHAR PRIMARY KEY, user_id BIGINT NOT NULL, "
+                        "guild_id BIGINT NOT NULL, thread_id BIGINT NULL, anon BOOLEAN NOT NULL DEFAULT 0)"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "CREATE TABLE cached_attachments ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, channel_id BIGINT NOT NULL, "
+                        "message_id BIGINT NOT NULL, attachment_id BIGINT NOT NULL, "
+                        "filename VARCHAR NOT NULL, content_type VARCHAR NOT NULL, data BLOB NOT NULL)"
+                    )
+                )
+                await conn.execute(
+                    text(
+                        "CREATE TABLE archived_transcripts ("
+                        "id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id BIGINT NOT NULL, "
+                        "channel_id BIGINT NOT NULL, channel_name VARCHAR NOT NULL, "
+                        "exported_by BIGINT NOT NULL, html_content TEXT NOT NULL, created_at TIMESTAMP NOT NULL)"
+                    )
+                )
+                # Insert duplicate modmail rows for the same user_id
+                await conn.execute(
+                    text(
+                        "INSERT INTO modmail (uuid, user_id, guild_id, thread_id, anon) "
+                        "VALUES ('a-uuid', 42, 100, 1000, 0), ('b-uuid', 42, 100, 1001, 0)"
+                    )
+                )
+
+                # Run migration twice to verify idempotency
+                await migrate_v3_3_0(conn)
+                await migrate_v3_3_0(conn)
+
+                def _check_schema(sync_conn):
+                    insp = inspect(sync_conn)
+                    cols = {c["name"] for c in insp.get_columns("cached_attachments")}
+                    modmail_idxs = {i["name"]: i["unique"] for i in insp.get_indexes("modmail")}
+                    inf_idxs = {i["name"] for i in insp.get_indexes("infractions")}
+                    return cols, modmail_idxs, inf_idxs
+
+                cols, modmail_idxs, inf_idxs = await conn.run_sync(_check_schema)
+                self.assertIn("created_at", cols)
+                self.assertTrue(modmail_idxs.get("ix_modmail_user_id"))
+                self.assertTrue(modmail_idxs.get("ix_modmail_thread_id"))
+                self.assertIn("ix_infractions_user_id", inf_idxs)
+                self.assertIn("ix_infractions_guild", inf_idxs)
+
+                # Unique constraint prevents duplicate user_id inserts
+                with self.assertRaises(IntegrityError):
+                    async with conn.begin_nested():
+                        await conn.execute(
+                            text(
+                                "INSERT INTO modmail (uuid, user_id, guild_id, thread_id, anon) "
+                                "VALUES ('c-uuid', 42, 100, 2000, 0)"
+                            )
+                        )
+        finally:
+            await legacy_engine.dispose()
+
 
 class TestDatabaseAttachmentHandler(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -211,6 +381,40 @@ class TestDatabaseAttachmentHandler(unittest.IsolatedAsyncioTestCase):
         result = await handler.process_asset(mock_attachment)
         self.assertEqual(result.url, "https://cdn.discordapp.com/unrelated.txt")
         self.assertEqual(result.proxy_url, "https://media.discordapp.net/unrelated.txt")
+
+    async def test_process_asset_sanitizes_xss_mime_types(self):
+        for dangerous_mime in ("text/html", "text/html; charset=utf-8", "image/svg+xml", "application/javascript"):
+            cached = CachedAttachment(
+                id=10,
+                channel_id=100,
+                message_id=200,
+                attachment_id=5001,
+                filename="payload.html",
+                content_type=dangerous_mime,
+                data=b"<script>alert(1)</script>",
+            )
+            handler = DatabaseAttachmentHandler([cached])
+            att = MagicMock(spec=discord.Attachment)
+            att.id = 5001
+            att.filename = "payload.html"
+            att.url = "https://cdn.discordapp.com/payload.html"
+            att.proxy_url = "https://media.discordapp.net/payload.html"
+
+            result = await handler.process_asset(att)
+            self.assertTrue(result.url.startswith("data:application/octet-stream;base64,"))
+            self.assertEqual(result.proxy_url, result.url)
+
+    def test_sanitize_content_type_and_filename_helpers(self):
+        self.assertEqual(sanitize_content_type("IMAGE/PNG; charset=utf-8"), "image/png")
+        self.assertEqual(sanitize_content_type("audio/mpeg"), "audio/mpeg")
+        self.assertEqual(sanitize_content_type("video/webm"), "video/webm")
+        self.assertEqual(sanitize_content_type("text/plain; charset=utf-8"), "text/plain")
+        self.assertEqual(sanitize_content_type("text/html"), "application/octet-stream")
+        self.assertEqual(sanitize_content_type("image/svg+xml"), "application/octet-stream")
+        self.assertEqual(sanitize_content_type(None), "application/octet-stream")
+
+        self.assertEqual(sanitize_filename("../../secret/file.txt"), "secret_file.txt")
+        self.assertEqual(sanitize_filename("///...", fallback="safe"), "safe")
 
 
 class TestOnMessageAutoSaveAttachments(unittest.IsolatedAsyncioTestCase):
@@ -507,8 +711,40 @@ class TestExportAndArchiveFlow(unittest.IsolatedAsyncioTestCase):
         ctx.followup.send.assert_awaited_once()
         call_args, call_kwargs = ctx.followup.send.call_args
         self.assertIn("modmail-thread export", call_args[0])
+        self.assertTrue(call_kwargs.get("ephemeral"))
         self.assertIsInstance(call_kwargs["file"], discord.File)
         self.assertTrue(call_kwargs["file"].filename.endswith(".html"))
+
+    @patch("extensions.moderation.channel_exporter.export_and_archive_channel", new_callable=AsyncMock)
+    async def test_slash_command_export_sanitizes_filename_and_handles_413(self, mock_export_helper):
+        mock_export_helper.return_value = ("<html><body>Large</body></html>", 77)
+
+        ctx = MagicMock(spec=discord.ApplicationContext)
+        ctx.channel = MagicMock(spec=discord.TextChannel)
+        ctx.channel.id = 701
+        ctx.channel.name = "../../bad/channel"
+        ctx.guild = MagicMock(spec=discord.Guild, id=501)
+        ctx.author = MagicMock(spec=discord.Member, id=999)
+        ctx.author.name = "mod\\name"
+        ctx.response = MagicMock()
+        ctx.response.defer = AsyncMock()
+        ctx.followup = MagicMock()
+        http_413 = discord.HTTPException(MagicMock(status=413), "Request entity too large")
+        ctx.followup.send = AsyncMock(side_effect=[http_413, None])
+
+        await self.cog.export.callback(self.cog, ctx)
+
+        self.assertEqual(ctx.followup.send.await_count, 2)
+        first_file = ctx.followup.send.call_args_list[0].kwargs["file"]
+        self.assertNotIn("/", first_file.filename)
+        self.assertNotIn("\\", first_file.filename)
+        self.assertNotIn("..", first_file.filename)
+        self.assertTrue(ctx.followup.send.call_args_list[0].kwargs.get("ephemeral"))
+
+        second_args, second_kwargs = ctx.followup.send.call_args_list[1]
+        self.assertIn("too large", second_args[0])
+        self.assertIn("77", second_args[0])
+        self.assertTrue(second_kwargs.get("ephemeral"))
 
     @patch("extensions.moderation.channel_exporter.export_and_archive_channel", new_callable=AsyncMock)
     async def test_slash_command_export_empty_channel(self, mock_export_helper):

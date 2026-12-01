@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import typing as t
 
 import discord
@@ -30,22 +30,13 @@ PAST_TENSE_ACTIONS = {
 class ModerationEvents(commands.Cog):
     def __init__(self, client: Bot, infractions_repo: InfractionsRepository | None = None):
         self.client: Bot = client
-        self.logger = CustomLogger(self.qualified_name, getattr(self.client, "boot_time", datetime.now()))
+        self.logger = CustomLogger(self.qualified_name, getattr(self.client, "boot_time", datetime.now(UTC)))
         if infractions_repo is not None:
             self.infractions_repo = infractions_repo
         elif hasattr(self.client, "db") and hasattr(self.client.db, "session_maker"):
             self.infractions_repo = InfractionsRepository(self.client.db.session_maker)
         else:
             self.infractions_repo = None  # type: ignore[assignment]
-
-    @commands.Cog.listener("on_ready")
-    async def on_ready(self):
-        self.client.add_view(
-            ModerationQuickTicketView(
-                bot=self.client,
-                infractions_repo=self.infractions_repo,
-            )
-        )
 
     async def _execute_discord_action(
         self,
@@ -59,11 +50,13 @@ class ModerationEvents(commands.Cog):
             if action == InfractionsEnum.Ban:
                 await guild.ban(member, reason=reason)
             elif action == InfractionsEnum.Kick:
-                if hasattr(member, "kick"):
+                if isinstance(member, discord.Member):
                     await member.kick(reason=reason)
                 elif hasattr(guild, "kick"):
                     await guild.kick(member, reason=reason)
             elif action == InfractionsEnum.Timeout:
+                if not isinstance(member, discord.Member):
+                    return False
                 duration: timedelta = kwargs["duration"]
                 await member.timeout_for(duration=duration, reason=reason)
             elif action == InfractionsEnum.Warn:
@@ -88,6 +81,7 @@ class ModerationEvents(commands.Cog):
         is_red = action in (InfractionsEnum.Ban, InfractionsEnum.Kick)
         color = discord.Color.brand_red() if is_red else discord.Color.yellow()
         title = kwargs.get("embed_title", action.value)
+        now = datetime.now(UTC)
 
         embed = discord.Embed(title=title, color=color)
         embed.add_field(name="User", value=member.mention, inline=False)
@@ -95,11 +89,11 @@ class ModerationEvents(commands.Cog):
         if action == InfractionsEnum.Timeout and "duration" in kwargs:
             embed.add_field(
                 name="Until",
-                value=format_dt(datetime.now() + kwargs["duration"], "R"),
+                value=format_dt(now + kwargs["duration"], "R"),
                 inline=False,
             )
         embed.add_field(name="Reason", value=kwargs.get("log_reason", reason), inline=False)
-        embed.add_field(name="Date", value=format_dt(datetime.now(), "F"), inline=False)
+        embed.add_field(name="Date", value=format_dt(now, "F"), inline=False)
         embed.set_footer(text=f"Case ID: {case_id}")
         return embed
 
@@ -126,8 +120,10 @@ class ModerationEvents(commands.Cog):
                 await member.send(embeds=[embed, *extra_embeds], view=view)
             else:
                 await member.send(embed=embed, view=view)
-        except (discord.Forbidden, discord.HTTPException):
-            pass
+        except discord.Forbidden:
+            self.logger.debug(f"Could not DM user {member.id}: DMs are closed or bot is blocked.")
+        except discord.HTTPException as exc:
+            self.logger.warning(f"Failed to send moderation DM to user {member.id}: {exc}")
 
     async def _send_mod_log(
         self,
@@ -145,7 +141,9 @@ class ModerationEvents(commands.Cog):
         if hasattr(guild, "get_or_fetch"):
             log_channel = await guild.get_or_fetch(discord.TextChannel, channel_id, default=None)
         elif hasattr(guild, "get_channel"):
-            log_channel = guild.get_channel(channel_id)
+            fetched = guild.get_channel(channel_id)
+            if isinstance(fetched, discord.TextChannel):
+                log_channel = fetched
 
         if log_channel:
             try:
@@ -189,17 +187,18 @@ class ModerationEvents(commands.Cog):
         case_id: int,
         **kwargs,
     ) -> None:
+        now = datetime.now(UTC)
         mod_embed = discord.Embed(title=f"{action.value} successful", color=discord.Color.brand_green())
         mod_embed.add_field(name="User", value=member.mention, inline=False)
         mod_embed.add_field(name="Moderator", value=moderator.mention, inline=False)
         if action == InfractionsEnum.Timeout and "duration" in kwargs:
             mod_embed.add_field(
                 name="Until",
-                value=format_dt(datetime.now() + kwargs["duration"], "R"),
+                value=format_dt(now + kwargs["duration"], "R"),
                 inline=False,
             )
         mod_embed.add_field(name="Reason", value=reason, inline=False)
-        mod_embed.add_field(name="Date", value=format_dt(datetime.now(), "F"), inline=False)
+        mod_embed.add_field(name="Date", value=format_dt(now, "F"), inline=False)
         mod_embed.set_footer(text=f"Case ID: {case_id}")
 
         target_name = PAST_TENSE_ACTIONS.get(action, f"{action.value.lower()}ed")
@@ -210,6 +209,62 @@ class ModerationEvents(commands.Cog):
             )
         )
         await self._send_ctx_response(ctx, embed=mod_embed, view=view, ephemeral=True)
+
+    async def _send_action_failure(
+        self,
+        ctx: discord.ApplicationContext | None,
+        action: InfractionsEnum,
+        member: discord.Member | discord.User,
+    ) -> None:
+        if ctx is None:
+            return
+        err_embed = discord.Embed(
+            title=f"Failed to {action.value.lower()} user",
+            description=f"An error occurred while attempting to {action.value.lower()} {member.mention}.",
+            color=discord.Color.brand_red(),
+        )
+        await self._send_ctx_response(ctx, embed=err_embed, ephemeral=True)
+
+    async def _execute_removal_action(
+        self,
+        action: InfractionsEnum,
+        member: discord.Member | discord.User,
+        guild: discord.Guild,
+        reason: str,
+        moderator: discord.Member | discord.User | discord.ClientUser,
+        **kwargs,
+    ) -> tuple[int, discord.Embed] | None:
+        case_id = await self.infractions_repo.create_infraction(
+            user=member, infraction=action, reason=reason, guild=guild
+        )
+        embed = self._build_moderation_embed(action, member, moderator, reason, case_id, **kwargs)
+        await self._send_dm(member, embed, **kwargs)
+
+        success = await self._execute_discord_action(action, member, guild, reason, **kwargs)
+        if not success:
+            await self.infractions_repo.delete_infraction(case_id)
+            return None
+        return case_id, embed
+
+    async def _execute_non_removal_action(
+        self,
+        action: InfractionsEnum,
+        member: discord.Member | discord.User,
+        guild: discord.Guild,
+        reason: str,
+        moderator: discord.Member | discord.User | discord.ClientUser,
+        **kwargs,
+    ) -> tuple[int, discord.Embed] | None:
+        success = await self._execute_discord_action(action, member, guild, reason, **kwargs)
+        if not success:
+            return None
+
+        case_id = await self.infractions_repo.create_infraction(
+            user=member, infraction=action, reason=reason, guild=guild
+        )
+        embed = self._build_moderation_embed(action, member, moderator, reason, case_id, **kwargs)
+        await self._send_dm(member, embed, **kwargs)
+        return case_id, embed
 
     @commands.Cog.listener("on_moderation_action")
     async def on_moderation_action(
@@ -227,39 +282,18 @@ class ModerationEvents(commands.Cog):
             except ValueError:
                 action = InfractionsEnum(action)
 
-        # 1. Create Database Infraction to obtain case_id
-        case_id = await self.infractions_repo.create_infraction(
-            user=member, infraction=action, reason=reason, guild=guild
-        )
-
-        # 2. Build Standardized Embeds
-        embed = self._build_moderation_embed(action, member, moderator, reason, case_id, **kwargs)
-
-        # 3. DM the Disciplined User before removal (Ban/Kick) while still in guild
         if action in (InfractionsEnum.Ban, InfractionsEnum.Kick):
-            await self._send_dm(member, embed, **kwargs)
+            result = await self._execute_removal_action(action, member, guild, reason, moderator, **kwargs)
+        else:
+            result = await self._execute_non_removal_action(action, member, guild, reason, moderator, **kwargs)
 
-        # 4. Execute Discord Moderation Action
-        success = await self._execute_discord_action(action, member, guild, reason, **kwargs)
-        if not success:
-            ctx = kwargs.get("ctx")
-            if ctx is not None:
-                err_embed = discord.Embed(
-                    title=f"Failed to {action.value.lower()} user",
-                    description=f"An error occurred while attempting to {action.value.lower()} {member.mention}.",
-                    color=discord.Color.brand_red(),
-                )
-                await self._send_ctx_response(ctx, embed=err_embed, ephemeral=True)
+        if result is None:
+            await self._send_action_failure(kwargs.get("ctx"), action, member)
             return None
 
-        # DM disciplined user after successful action for non-removal actions (Timeout/Warn)
-        if action not in (InfractionsEnum.Ban, InfractionsEnum.Kick):
-            await self._send_dm(member, embed, **kwargs)
-
-        # 5. Send to ModLogChannel
+        case_id, embed = result
         await self._send_mod_log(guild, embed)
 
-        # 6. Send Moderator Feedback (if ctx is provided in kwargs)
         ctx = kwargs.get("ctx")
         if ctx is not None:
             feedback_kwargs = {k: v for k, v in kwargs.items() if k != "ctx"}

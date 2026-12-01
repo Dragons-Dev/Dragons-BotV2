@@ -144,6 +144,7 @@ class TestModerationEvents(unittest.IsolatedAsyncioTestCase):
         # 6. Moderator feedback via followup (since is_done=True)
         ctx.followup.send.assert_awaited_once()
         mod_call_kwargs = ctx.followup.send.call_args.kwargs
+        self.assertTrue(mod_call_kwargs.get("ephemeral"))
         mod_embed = mod_call_kwargs.get("embed")
         self.assertIsNotNone(mod_embed)
         self.assertEqual(mod_embed.title, "Ban successful")
@@ -221,10 +222,13 @@ class TestModerationEvents(unittest.IsolatedAsyncioTestCase):
             ctx=ctx,
         )
         self.assertIsNone(result)
+        # Orphaned DB infraction must be rolled back on failed Ban
+        self.assertIsNone(await self.infractions_repo.get_infraction(case_id=None, user=self.member))
         # ModLogChannel should NOT be sent when discord action fails
         self.log_channel.send.assert_not_called()
-        # Moderator receives error feedback
+        # Moderator receives error feedback ephemerally
         ctx.followup.send.assert_awaited_once()
+        self.assertTrue(ctx.followup.send.call_args.kwargs.get("ephemeral"))
         err_embed = ctx.followup.send.call_args.kwargs.get("embed")
         self.assertIsNotNone(err_embed)
         self.assertEqual(err_embed.title, "Failed to ban user")
@@ -245,13 +249,31 @@ class TestModerationEvents(unittest.IsolatedAsyncioTestCase):
             ctx=ctx,
         )
         self.assertIsNone(result)
+        # No DB infraction created when Timeout fails
+        self.assertIsNone(await self.infractions_repo.get_infraction(case_id=None, user=self.member))
         self.log_channel.send.assert_not_called()
         self.member.send.assert_not_called()
         ctx.response.send_message.assert_awaited_once()
+        self.assertTrue(ctx.response.send_message.call_args.kwargs.get("ephemeral"))
         err_embed = ctx.response.send_message.call_args.kwargs.get("embed")
         self.assertIsNotNone(err_embed)
         self.assertEqual(err_embed.title, "Failed to timeout user")
         self.assertEqual(err_embed.color, discord.Color.brand_red())
+
+    async def test_delete_infraction_and_falsy_case_id_zero(self):
+        # Falsy case_id=0 must not raise LookupError
+        self.assertIsNone(await self.infractions_repo.get_infraction(case_id=0, user=None))
+        # Delete non-existent case returns False
+        self.assertFalse(await self.infractions_repo.delete_infraction(99999))
+        # Create and delete returns True
+        case_id = await self.infractions_repo.create_infraction(
+            user=self.member,
+            infraction=InfractionsEnum.Warn,
+            reason="Test delete",
+            guild=self.guild,
+        )
+        self.assertTrue(await self.infractions_repo.delete_infraction(case_id))
+        self.assertIsNone(await self.infractions_repo.get_infraction(case_id=case_id, user=None))
 
     async def test_on_moderation_action_mod_log_failure_does_not_abort_feedback(self):
         setting_mock = MagicMock()

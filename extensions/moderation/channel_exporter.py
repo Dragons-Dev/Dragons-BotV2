@@ -1,12 +1,13 @@
 import base64
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 import io
+import re
 
 import chat_exporter
 import discord
 import pycord.multicog as pycog
-from discord.ext import commands
+from discord.ext import commands, tasks
 
 from utils import Bot, CustomLogger, is_team
 from utils.enums import SettingsEnum
@@ -14,9 +15,49 @@ from utils.enums import SettingsEnum
 from .models import CachedAttachment
 from .repository import ChannelExporterRepository
 
-__all__ = ["ChannelExporter", "DatabaseAttachmentHandler", "export_and_archive_channel", "setup"]
+__all__ = [
+    "MAX_ATTACHMENT_SIZE",
+    "SAFE_MIME_TYPES",
+    "ChannelExporter",
+    "DatabaseAttachmentHandler",
+    "export_and_archive_channel",
+    "sanitize_content_type",
+    "sanitize_filename",
+    "setup",
+]
 
 MAX_ATTACHMENT_SIZE = 10 * 1024 * 1024  # 10 MB
+ORPHANED_ATTACHMENT_TTL_DAYS = 7
+
+SAFE_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "image/png",
+        "image/jpeg",
+        "image/gif",
+        "image/webp",
+        "video/mp4",
+        "video/webm",
+        "text/plain",
+    }
+)
+_SAFE_AUDIO_MIME_RE = re.compile(r"^audio/[a-z0-9.+-]+$")
+_FILENAME_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
+
+
+def sanitize_content_type(content_type: str | None) -> str:
+    """Normalizes a MIME type and restricts it to a strict allowlist to prevent data-URI XSS."""
+    if not content_type:
+        return "application/octet-stream"
+    normalized = content_type.split(";", 1)[0].strip().lower()
+    if normalized in SAFE_MIME_TYPES or _SAFE_AUDIO_MIME_RE.match(normalized):
+        return normalized
+    return "application/octet-stream"
+
+
+def sanitize_filename(name: str, fallback: str = "export") -> str:
+    """Sanitizes a filename fragment by removing path separators and unsafe characters."""
+    cleaned = _FILENAME_UNSAFE_RE.sub("_", name).strip("._-")
+    return cleaned[:100] if cleaned else fallback
 
 
 class DatabaseAttachmentHandler(chat_exporter.AttachmentHandler):
@@ -45,8 +86,9 @@ class DatabaseAttachmentHandler(chat_exporter.AttachmentHandler):
     async def process_asset(self, attachment: discord.Attachment) -> discord.Attachment:
         cached = self.cached_by_id.get(attachment.id) or self.cached_by_name.get(attachment.filename)
         if cached is not None:
+            safe_mime = sanitize_content_type(cached.content_type)
             b64_str = base64.b64encode(cached.data).decode("ascii")
-            data_uri = f"data:{cached.content_type};base64,{b64_str}"
+            data_uri = f"data:{safe_mime};base64,{b64_str}"
             attachment.url = data_uri
             attachment.proxy_url = data_uri
         return attachment
@@ -104,6 +146,25 @@ class ChannelExporter(commands.Cog):
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
         self.exporter_repo = exporter_repo or ChannelExporterRepository(self.client.db.session_maker)
 
+    def cog_unload(self) -> None:
+        if self.cleanup_orphaned_attachments.is_running():
+            self.cleanup_orphaned_attachments.cancel()
+
+    @commands.Cog.listener("on_start_done")
+    async def on_start_done(self) -> None:
+        if not self.cleanup_orphaned_attachments.is_running():
+            self.cleanup_orphaned_attachments.start()
+
+    @tasks.loop(hours=6)
+    async def cleanup_orphaned_attachments(self) -> None:
+        cutoff = datetime.now(UTC) - timedelta(days=ORPHANED_ATTACHMENT_TTL_DAYS)
+        try:
+            deleted = await self.exporter_repo.delete_orphaned_attachments(cutoff)
+            if deleted:
+                self.logger.info(f"Cleaned up {deleted} orphaned cached attachment(s).")
+        except Exception as exc:
+            self.logger.warning(f"Failed to clean up orphaned cached attachments: {exc}")
+
     async def export_and_archive_channel(
         self,
         channel: discord.TextChannel | discord.Thread,
@@ -142,8 +203,9 @@ class ChannelExporter(commands.Cog):
 
         modmail_channel_id = int(setting.value)
         parent_id = getattr(channel, "parent_id", None)
-        if parent_id is None and getattr(channel, "parent", None) is not None:
-            parent_id = channel.parent.id
+        parent = getattr(channel, "parent", None)
+        if parent_id is None and parent is not None:
+            parent_id = getattr(parent, "id", None)
 
         if parent_id == modmail_channel_id:
             return True
@@ -165,8 +227,8 @@ class ChannelExporter(commands.Cog):
             self.logger.warning(f"Failed to read attachment {attachment.id}: {exc}")
             return
 
-        content_type = getattr(attachment, "content_type", None) or "application/octet-stream"
-        await self.exporter_repo.save_attachment(
+        content_type = sanitize_content_type(getattr(attachment, "content_type", None))
+        saved = await self.exporter_repo.save_attachment(
             channel_id=msg.channel.id,
             message_id=msg.id,
             attachment_id=attachment.id,
@@ -174,6 +236,11 @@ class ChannelExporter(commands.Cog):
             content_type=content_type,
             data=data,
         )
+        if saved is None:
+            self.logger.warning(
+                f"Skipped caching attachment {attachment.id} in channel {msg.channel.id}: "
+                "channel attachment byte limit reached."
+            )
 
     @commands.Cog.listener("on_message")
     async def on_message(self, msg: discord.Message) -> None:
@@ -194,9 +261,14 @@ class ChannelExporter(commands.Cog):
             await ctx.respond("This command can only be used in a server.", ephemeral=True)
             return
 
+        channel = ctx.channel
+        if not isinstance(channel, (discord.TextChannel, discord.Thread)):
+            await ctx.respond("This command can only be used in a text channel or thread.", ephemeral=True)
+            return
+
         await ctx.response.defer(ephemeral=True, invisible=False)
-        transcript_html, _ = await self.export_and_archive_channel(
-            channel=ctx.channel,
+        transcript_html, archive_id = await self.export_and_archive_channel(
+            channel=channel,
             guild=ctx.guild,
             exported_by_id=ctx.author.id,
         )
@@ -205,12 +277,28 @@ class ChannelExporter(commands.Cog):
             await ctx.followup.send("Could not export channel. The channel may be empty.", ephemeral=True)
             return
 
-        channel_name = getattr(ctx.channel, "name", f"channel-{ctx.channel.id}")
+        channel_name = getattr(channel, "name", f"channel-{channel.id}")
         author_name = getattr(ctx.author, "name", "unknown")
-        filename = f"{datetime.now().strftime('%Y-%m-%d')}-{channel_name}-{author_name}.html"
-        temp = io.StringIO(transcript_html)
+        safe_channel = sanitize_filename(channel_name, fallback=f"channel-{channel.id}")
+        safe_author = sanitize_filename(author_name, fallback="unknown")
+        filename = f"{datetime.now(UTC).strftime('%Y-%m-%d')}-{safe_channel}-{safe_author}.html"
+        temp = io.BytesIO(transcript_html.encode("utf-8"))
         file = discord.File(fp=temp, filename=filename)
-        await ctx.followup.send(f"{channel_name} export", file=file)
+        try:
+            await ctx.followup.send(f"{channel_name} export", file=file, ephemeral=True)
+        except discord.HTTPException as exc:
+            self.logger.warning(f"Failed to upload exported transcript for channel {channel.id}: {exc}")
+            if exc.status == 413:
+                await ctx.followup.send(
+                    f"The exported transcript is too large to upload to Discord, "
+                    f"but it was archived in the database (Archive ID: `{archive_id}`).",
+                    ephemeral=True,
+                )
+            else:
+                await ctx.followup.send(
+                    f"Failed to upload the exported transcript (Archive ID: `{archive_id}`).",
+                    ephemeral=True,
+                )
 
 
 def setup(client: Bot) -> None:

@@ -1,15 +1,26 @@
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 
 import discord
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select
 
 from utils.enums import InfractionsEnum
 from utils.orm_database.repository import BaseRepository
 
 from .models import ArchivedTranscript, CachedAttachment, Infractions, Modmail
 
-__all__ = ["ChannelExporterRepository", "InfractionsRepository", "ModmailRepository"]
+__all__ = [
+    "MAX_CHANNEL_ATTACHMENT_BYTES",
+    "ChannelExporterRepository",
+    "InfractionsRepository",
+    "ModmailRepository",
+]
+
+MAX_CHANNEL_ATTACHMENT_BYTES = 25 * 1024 * 1024  # 25 MB cumulative limit per channel
+
+
+def _utcnow_naive() -> datetime:
+    return datetime.now(UTC).replace(tzinfo=None)
 
 
 class InfractionsRepository(BaseRepository):
@@ -32,7 +43,11 @@ class InfractionsRepository(BaseRepository):
         """
         async with self.session() as session:
             record = Infractions(
-                user_id=user.id, infraction=infraction.value, reason=reason, date=datetime.now(), guild=guild.id
+                user_id=user.id,
+                infraction=infraction.value,
+                reason=reason,
+                date=_utcnow_naive(),
+                guild=guild.id,
             )
             session.add(record)
             await session.flush()
@@ -57,9 +72,9 @@ class InfractionsRepository(BaseRepository):
             LookupError: If both case_id and user are None.
         """
         async with self.session() as session:
-            if case_id:
+            if case_id is not None:
                 query = select(Infractions).where(Infractions.case_id == case_id)
-            elif user:
+            elif user is not None:
                 query = select(Infractions).where(Infractions.user_id == user.id)
             else:
                 raise LookupError("Both arguments are 'None'. At least one must have a value!")
@@ -71,6 +86,20 @@ class InfractionsRepository(BaseRepository):
         if len(infractions) == 1:
             return infractions[0]
         return infractions
+
+    async def delete_infraction(self, case_id: int) -> bool:
+        """
+        Deletes an infraction record by case ID.
+
+        Args:
+            case_id (int): The case ID of the infraction to delete.
+
+        Returns:
+            bool: True if a record was deleted, False otherwise.
+        """
+        async with self.session() as session:
+            result = await session.execute(delete(Infractions).where(Infractions.case_id == case_id))
+            return bool(getattr(result, "rowcount", 0))
 
 
 class ModmailRepository(BaseRepository):
@@ -98,9 +127,10 @@ class ModmailRepository(BaseRepository):
 
     async def get_modmail(
         self,
-        user: discord.User | discord.Member | None = None,
+        user: discord.User | discord.Member | discord.Object | None = None,
         uuid: str | None = None,
         thread_id: int | None = None,
+        guild_id: int | None = None,
     ) -> Modmail | None:
         async with self.session() as session:
             conditions = []
@@ -110,6 +140,8 @@ class ModmailRepository(BaseRepository):
                 conditions.append(Modmail.uuid == uuid)
             if user is not None:
                 conditions.append(Modmail.user_id == user.id)
+            if guild_id is not None:
+                conditions.append(Modmail.guild_id == guild_id)
             if not conditions:
                 raise LookupError("All arguments are 'None'. At least one must have a value!")
             query = select(Modmail).where(*conditions)
@@ -125,9 +157,10 @@ class ModmailRepository(BaseRepository):
 
     async def delete_modmail(
         self,
-        user: discord.User | discord.Member | None = None,
+        user: discord.User | discord.Member | discord.Object | None = None,
         uuid: str | None = None,
         thread_id: int | None = None,
+        guild_id: int | None = None,
     ) -> None:
         async with self.session() as session:
             conditions = []
@@ -137,6 +170,8 @@ class ModmailRepository(BaseRepository):
                 conditions.append(Modmail.uuid == uuid)
             if user is not None:
                 conditions.append(Modmail.user_id == user.id)
+            if guild_id is not None:
+                conditions.append(Modmail.guild_id == guild_id)
             if not conditions:
                 raise LookupError("All arguments are 'None'. At least one must have a value!")
             await session.execute(delete(Modmail).where(*conditions))
@@ -144,6 +179,15 @@ class ModmailRepository(BaseRepository):
 
 class ChannelExporterRepository(BaseRepository):
     """Repository for channel exporter cached attachments and archived transcripts."""
+
+    async def get_channel_attachments_size(self, channel_id: int) -> int:
+        """Returns the total cached attachment byte size for a channel."""
+        async with self.session() as session:
+            query = select(func.coalesce(func.sum(func.length(CachedAttachment.data)), 0)).where(
+                CachedAttachment.channel_id == channel_id
+            )
+            total = (await session.execute(query)).scalar_one()
+            return int(total or 0)
 
     async def save_attachment(
         self,
@@ -153,9 +197,10 @@ class ChannelExporterRepository(BaseRepository):
         filename: str,
         content_type: str,
         data: bytes,
-    ) -> CachedAttachment:
+        max_channel_bytes: int = MAX_CHANNEL_ATTACHMENT_BYTES,
+    ) -> CachedAttachment | None:
         """
-        Saves a cached attachment in the database.
+        Saves a cached attachment in the database if the channel's cumulative byte limit is not exceeded.
 
         Args:
             channel_id (int): The ID of the channel where the attachment was sent.
@@ -164,11 +209,19 @@ class ChannelExporterRepository(BaseRepository):
             filename (str): The filename of the attachment.
             content_type (str): The MIME content type.
             data (bytes): The raw binary content of the attachment.
+            max_channel_bytes (int): Cumulative byte cap per channel.
 
         Returns:
-            CachedAttachment: The saved cached attachment model instance.
+            CachedAttachment | None: The saved cached attachment, or None if the channel byte limit would be exceeded.
         """
         async with self.session() as session:
+            size_query = select(func.coalesce(func.sum(func.length(CachedAttachment.data)), 0)).where(
+                CachedAttachment.channel_id == channel_id
+            )
+            current_bytes = int((await session.execute(size_query)).scalar_one() or 0)
+            if current_bytes + len(data) > max_channel_bytes:
+                return None
+
             record = CachedAttachment(
                 channel_id=channel_id,
                 message_id=message_id,
@@ -176,6 +229,7 @@ class ChannelExporterRepository(BaseRepository):
                 filename=filename,
                 content_type=content_type,
                 data=data,
+                created_at=_utcnow_naive(),
             )
             session.add(record)
             await session.flush()
@@ -206,6 +260,26 @@ class ChannelExporterRepository(BaseRepository):
             query = delete(CachedAttachment).where(CachedAttachment.channel_id == channel_id)
             await session.execute(query)
 
+    async def delete_orphaned_attachments(self, older_than: datetime) -> int:
+        """
+        Deletes cached attachments older than `older_than` that are not linked to an active Modmail thread.
+
+        Args:
+            older_than (datetime): Cutoff UTC timestamp (naive or aware; normalized to naive UTC).
+
+        Returns:
+            int: Number of deleted attachment rows.
+        """
+        cutoff = older_than.astimezone(UTC).replace(tzinfo=None) if older_than.tzinfo else older_than
+        active_threads = select(Modmail.thread_id).where(Modmail.thread_id.is_not(None))
+        async with self.session() as session:
+            query = delete(CachedAttachment).where(
+                CachedAttachment.created_at < cutoff,
+                CachedAttachment.channel_id.not_in(active_threads),
+            )
+            result = await session.execute(query)
+            return int(getattr(result, "rowcount", 0) or 0)
+
     async def save_transcript(
         self,
         guild_id: int,
@@ -234,7 +308,7 @@ class ChannelExporterRepository(BaseRepository):
                 channel_name=channel_name,
                 exported_by=exported_by,
                 html_content=html_content,
-                created_at=datetime.now(),
+                created_at=_utcnow_naive(),
             )
             session.add(transcript)
             await session.flush()

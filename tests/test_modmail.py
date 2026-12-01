@@ -1,14 +1,17 @@
 from datetime import datetime
 from types import SimpleNamespace
+from typing import Any, cast
 import unittest
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 import discord
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from extensions.moderation.modmail import (
     CloseModmailThreadView,
     EndModmailView,
+    GuildSelectDropdown,
     ModMail,
     _closure_message,
     _first_int,
@@ -88,6 +91,29 @@ class TestModmailRepositoryCRUD(unittest.IsolatedAsyncioTestCase):
         # Safe no-op delete
         await self.repo.delete_modmail(thread_id=5555)
 
+    async def test_uniqueness_and_guild_id_filter(self):
+        user1 = mock_entity(101)
+        user2 = mock_entity(102)
+        guild1 = mock_entity(201)
+        guild2 = mock_entity(202)
+
+        await self.repo.create_modmail(user1, guild1, "uuid-1", anonymous=False, thread_id=None)  # type: ignore[arg-type]
+        # Multiple NULL thread_ids for different users are allowed
+        await self.repo.create_modmail(user2, guild2, "uuid-2", anonymous=False, thread_id=None)  # type: ignore[arg-type]
+
+        # Duplicate user_id violates UNIQUE constraint
+        with self.assertRaises(IntegrityError):
+            await self.repo.create_modmail(user1, guild2, "uuid-dup-user", anonymous=False, thread_id=None)  # type: ignore[arg-type]
+
+        # Guild filter works
+        self.assertIsNotNone(await self.repo.get_modmail(uuid="uuid-1", guild_id=201))
+        self.assertIsNone(await self.repo.get_modmail(uuid="uuid-1", guild_id=202))
+
+        # Duplicate non-NULL thread_id violates UNIQUE constraint
+        await self.repo.update_thread_id("uuid-1", 9001)
+        with self.assertRaises(IntegrityError):
+            await self.repo.update_thread_id("uuid-2", 9001)
+
 
 class TestToEmbedAndAnonymity(unittest.TestCase):
     def test_first_int(self):
@@ -107,6 +133,9 @@ class TestToEmbedAndAnonymity(unittest.TestCase):
         uuid = "f47ac10b-58cc-4372-a567-0e02b2c3d479"
         embed = _to_embed(msg, uuid, anonymous=True)
 
+        assert embed.author is not None
+        assert embed.author.icon_url is not None
+        assert embed.footer is not None
         self.assertEqual(embed.author.name, f"Anon#{uuid[:7]}")
         self.assertIn("https://cdn.discordapp.com/embed/avatars/", embed.author.icon_url)
         self.assertIsNone(embed.author.url)
@@ -131,6 +160,8 @@ class TestToEmbedAndAnonymity(unittest.TestCase):
         uuid = "11111111-2222-3333-4444-555555555555"
         embed = _to_embed(msg, uuid, anonymous=False)
 
+        assert embed.author is not None
+        assert embed.footer is not None
         self.assertEqual(embed.author.name, "PublicUser")
         self.assertEqual(embed.author.url, "https://discord.id/?prefill=11223344")
         self.assertEqual(embed.author.icon_url, "https://cdn.discordapp.com/avatars/123/avatar.png")
@@ -301,6 +332,33 @@ class TestUserDMModmailFlow(unittest.IsolatedAsyncioTestCase):
         args, _ = msg.channel.send.call_args
         self.assertIn("to large to be send", args[0])
 
+    async def test_user_dm_outdated_modmail_channel_owner_warning_cooldown_and_forbidden(self):
+        msg = MagicMock(spec=discord.Message)
+        msg.guild = None
+        msg.author = MagicMock(spec=discord.User, bot=False, id=1001)
+        msg.attachments = []
+
+        mail = Modmail(uuid="abc", user_id=1001, guild_id=2001, anon=False)
+        self.repo.get_modmail.return_value = mail
+
+        guild = MagicMock(spec=discord.Guild, id=2001)
+        guild.owner = MagicMock(spec=discord.Member)
+        guild.owner.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(), "DMs closed"))
+
+        self.bot.db.get_setting.return_value = SimpleNamespace(value=9999)
+
+        async def fake_get_or_fetch(obj, attr, entity_id, default=None):
+            if attr == "guild":
+                return guild
+            return None
+
+        with patch("extensions.moderation.modmail.get_or_fetch", side_effect=fake_get_or_fetch):
+            # Two consecutive DMs must only attempt to warn the owner once (cooldown) and not crash on Forbidden
+            await self.cog.on_modmail(msg)
+            await self.cog.on_modmail(msg)
+
+        guild.owner.send.assert_awaited_once()
+
 
 class TestStaffMessageModmailFlow(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -358,14 +416,18 @@ class TestStaffMessageModmailFlow(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(embed.description, "Here is the response from staff.")
 
     async def test_staff_message_fallback_when_thread_id_not_set(self):
+        self.bot.user = MagicMock(spec=discord.ClientUser, id=5555)
         staff_author = MagicMock(spec=discord.Member, bot=False, name="StaffMod", id=8888)
         staff_author.display_avatar.url = "https://cdn.discordapp.com/avatars/8888/avatar.png"
 
+        guild = MagicMock(spec=discord.Guild, id=2001)
         thread = MagicMock(spec=discord.Thread)
         thread.id = 77777
         thread.parent_id = 3001
+        thread.guild = guild
 
         history_msg = MagicMock(spec=discord.Message)
+        history_msg.author = MagicMock(id=5555)
         embed_mock = MagicMock()
         embed_mock.footer.text = "UUID: fallback-uuid-123"
         history_msg.embeds = [embed_mock]
@@ -376,7 +438,7 @@ class TestStaffMessageModmailFlow(unittest.IsolatedAsyncioTestCase):
         thread.history = fake_history
 
         msg = MagicMock(spec=discord.Message)
-        msg.guild = MagicMock(spec=discord.Guild, id=2001)
+        msg.guild = guild
         msg.author = staff_author
         msg.channel = thread
         msg.content = "Fallback test response"
@@ -385,13 +447,13 @@ class TestStaffMessageModmailFlow(unittest.IsolatedAsyncioTestCase):
 
         self.bot.db.get_setting.return_value = SimpleNamespace(value=3001)
 
-        # First call by thread_id returns None; second call by uuid returns mail
+        # First call by thread_id returns None; second call by uuid+guild_id returns mail
         mail = Modmail(uuid="fallback-uuid-123", user_id=1001, guild_id=2001, anon=True, thread_id=None)
 
         async def fake_get_modmail(**kwargs):
             if kwargs.get("thread_id") == 77777:
                 return None
-            if kwargs.get("uuid") == "fallback-uuid-123":
+            if kwargs.get("uuid") == "fallback-uuid-123" and kwargs.get("guild_id") == 2001:
                 return mail
             return None
 
@@ -411,6 +473,102 @@ class TestStaffMessageModmailFlow(unittest.IsolatedAsyncioTestCase):
         # Verified fallback updated thread_id in DB
         self.repo.update_thread_id.assert_awaited_once_with("fallback-uuid-123", 77777)
         target_user.send.assert_awaited_once()
+
+    async def test_staff_message_fallback_rejects_non_bot_and_cross_guild_hijack(self):
+        self.bot.user = MagicMock(spec=discord.ClientUser, id=5555)
+        staff_author = MagicMock(spec=discord.Member, bot=False, name="StaffMod", id=8888)
+        staff_author.display_avatar.url = "https://cdn.discordapp.com/avatars/8888/avatar.png"
+
+        guild = MagicMock(spec=discord.Guild, id=2001)
+        thread = MagicMock(spec=discord.Thread)
+        thread.id = 77777
+        thread.parent_id = 3001
+        thread.guild = guild
+
+        # Message 1: spoofed by non-bot user; Message 2: bot message referencing another guild's mail
+        spoofed_msg = MagicMock(spec=discord.Message)
+        spoofed_msg.author = MagicMock(id=9999)
+        spoofed_embed = MagicMock()
+        spoofed_embed.footer.text = "UUID: victim-uuid"
+        spoofed_msg.embeds = [spoofed_embed]
+
+        cross_guild_msg = MagicMock(spec=discord.Message)
+        cross_guild_msg.author = MagicMock(id=5555)
+        cross_embed = MagicMock()
+        cross_embed.footer.text = "UUID: other-guild-uuid"
+        cross_guild_msg.embeds = [cross_embed]
+
+        async def fake_history(limit=50):
+            yield spoofed_msg
+            yield cross_guild_msg
+
+        thread.history = fake_history
+
+        msg = MagicMock(spec=discord.Message)
+        msg.guild = guild
+        msg.author = staff_author
+        msg.channel = thread
+        msg.content = "Hijack attempt"
+        msg.created_at = datetime.now()
+        msg.attachments = []
+
+        self.bot.db.get_setting.return_value = SimpleNamespace(value=3001)
+        # Even if repo somehow returns a mail from guild 9999, guild check blocks it
+        other_guild_mail = Modmail(uuid="other-guild-uuid", user_id=1001, guild_id=9999, anon=False, thread_id=None)
+
+        async def fake_get_modmail(**kwargs):
+            if kwargs.get("uuid") == "other-guild-uuid":
+                return other_guild_mail
+            return None
+
+        self.repo.get_modmail.side_effect = fake_get_modmail
+        await self.cog.on_modmail(msg)
+
+        self.repo.update_thread_id.assert_not_called()
+
+    async def test_staff_message_rejects_missing_parent_id_and_handles_forbidden_dm(self):
+        staff_author = MagicMock(spec=discord.Member, bot=False, name="StaffMod", id=8888)
+        staff_author.display_avatar.url = "https://cdn.discordapp.com/avatars/8888/avatar.png"
+
+        # Case 1: parent_id is None -> must be rejected
+        thread_no_parent = MagicMock(spec=discord.Thread)
+        thread_no_parent.id = 77777
+        thread_no_parent.parent_id = None
+        thread_no_parent.parent = None
+
+        msg1 = MagicMock(spec=discord.Message)
+        msg1.guild = MagicMock(spec=discord.Guild, id=2001)
+        msg1.author = staff_author
+        msg1.channel = thread_no_parent
+        self.bot.db.get_setting.return_value = SimpleNamespace(value=3001)
+
+        await self.cog.on_modmail(msg1)
+        self.repo.get_modmail.assert_not_called()
+
+        # Case 2: user.send raises discord.Forbidden -> replies gracefully in thread
+        thread_ok = MagicMock(spec=discord.Thread)
+        thread_ok.id = 77778
+        thread_ok.parent_id = 3001
+        msg2 = MagicMock(spec=discord.Message)
+        msg2.guild = MagicMock(spec=discord.Guild, id=2001)
+        msg2.author = staff_author
+        msg2.channel = thread_ok
+        msg2.content = "Hello"
+        msg2.created_at = datetime.now()
+        msg2.attachments = []
+        msg2.reply = AsyncMock()
+
+        mail = Modmail(uuid="ok-uuid", user_id=1001, guild_id=2001, anon=False, thread_id=77778)
+        self.repo.get_modmail.return_value = mail
+
+        target_user = MagicMock(spec=discord.User)
+        target_user.send = AsyncMock(side_effect=discord.Forbidden(MagicMock(), "DMs disabled"))
+
+        with patch("extensions.moderation.modmail.get_or_fetch", return_value=target_user):
+            await self.cog.on_modmail(msg2)
+
+        msg2.reply.assert_awaited_once()
+        self.assertIn("DMs disabled", msg2.reply.call_args.args[0])
 
 
 class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
@@ -631,8 +789,9 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
         self.repo.get_modmail.return_value = mail
 
         with patch("extensions.moderation.modmail.close_and_archive_modmail", new_callable=AsyncMock) as mock_close:
-            await cog.close_modmail.callback(cog, ctx)
+            await cast(Any, cog.close_modmail.callback)(cog, ctx)
 
+        self.assertTrue(ctx.response.send_message.call_args.kwargs.get("ephemeral"))
         mock_close.assert_awaited_once_with(
             bot=self.bot,
             mail=mail,
@@ -653,8 +812,9 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
         self.repo.get_modmail.return_value = mail
 
         with patch("extensions.moderation.modmail.close_and_archive_modmail", new_callable=AsyncMock) as mock_close:
-            await cog.close_modmail.callback(cog, ctx)
+            await cast(Any, cog.close_modmail.callback)(cog, ctx)
 
+        self.assertTrue(ctx.response.send_message.call_args.kwargs.get("ephemeral"))
         mock_close.assert_awaited_once_with(
             bot=self.bot,
             mail=mail,
@@ -689,8 +849,10 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
             mock_confirm_instance.wait = AsyncMock()
             mock_confirm_cls.return_value = mock_confirm_instance
 
-            await cog.end_modmail.callback(cog, ctx)
+            await cast(Any, cog.end_modmail.callback)(cog, ctx)
 
+        self.assertTrue(ctx.response.send_message.call_args.kwargs.get("ephemeral"))
+        self.assertTrue(ctx.followup.send.call_args.kwargs.get("ephemeral"))
         mock_close.assert_awaited_once_with(
             bot=self.bot,
             mail=mail,
@@ -711,7 +873,7 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
         # No active modmail yet
         self.repo.get_modmail.return_value = None
 
-        await cog.create_modmail.callback(cog, ctx, anonymous=True)
+        await cast(Any, cog.create_modmail.callback)(cog, ctx, anonymous=True)
 
         self.repo.create_modmail.assert_awaited_once()
         args, kwargs = self.repo.create_modmail.call_args
@@ -719,6 +881,59 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(args[1], ctx.guild)
         self.assertTrue(args[3])  # anonymous
         ctx.response.send_message.assert_awaited_once()
+        self.assertTrue(ctx.response.send_message.call_args.kwargs.get("ephemeral"))
+
+    async def test_slash_command_create_modmail_dm_zero_and_over_25_guilds(self):
+        cog = ModMail(self.bot, modmail_repo=self.repo)
+        self.repo.get_modmail.return_value = None
+
+        # 0 mutual guilds -> ephemeral error, no ValueError crash
+        ctx_empty = MagicMock(spec=discord.ApplicationContext)
+        ctx_empty.guild = None
+        ctx_empty.author = MagicMock(spec=discord.User, id=1001)
+        ctx_empty.author.mutual_guilds = []
+        ctx_empty.response = MagicMock()
+        ctx_empty.response.send_message = AsyncMock()
+
+        await cast(Any, cog.create_modmail.callback)(cog, ctx_empty, anonymous=False)
+        ctx_empty.response.send_message.assert_awaited_once()
+        self.assertTrue(ctx_empty.response.send_message.call_args.kwargs.get("ephemeral"))
+        self.assertIn("No mutual servers", ctx_empty.response.send_message.call_args.args[0])
+
+        # 30 mutual guilds -> capped at 25 options
+        ctx_many = MagicMock(spec=discord.ApplicationContext)
+        ctx_many.guild = None
+        ctx_many.author = MagicMock(spec=discord.User, id=1002)
+        ctx_many.author.mutual_guilds = [MagicMock(spec=discord.Guild, id=i, name=f"Guild {i}") for i in range(1, 31)]
+        ctx_many.response = MagicMock()
+        ctx_many.response.send_message = AsyncMock()
+        self.bot.db.get_setting.return_value = SimpleNamespace(value=1234)
+
+        await cast(Any, cog.create_modmail.callback)(cog, ctx_many, anonymous=False)
+        ctx_many.response.send_message.assert_awaited_once()
+        self.assertTrue(ctx_many.response.send_message.call_args.kwargs.get("ephemeral"))
+        select_view = ctx_many.response.send_message.call_args.kwargs["view"]
+        dropdown = select_view.children[0]
+        self.assertIsInstance(dropdown, GuildSelectDropdown)
+        self.assertEqual(len(dropdown.options), 25)
+
+    async def test_guild_select_dropdown_existing_session_is_ephemeral(self):
+        author = MagicMock(spec=discord.User, id=1001)
+        guild = MagicMock(spec=discord.Guild, id=2001)
+        guild.name = "ExistingGuild"
+        author.mutual_guilds = [guild]
+        self.bot.get_guild.return_value = guild
+        self.repo.get_modmail.return_value = Modmail(uuid="u1", user_id=1001, guild_id=2001, anon=False)
+
+        dropdown = GuildSelectDropdown(self.bot, author, anonymous=False, modmail_repo=self.repo)
+        interaction = MagicMock(spec=discord.Interaction)
+        interaction.response = MagicMock()
+        interaction.response.send_message = AsyncMock()
+
+        with patch.object(GuildSelectDropdown, "values", new_callable=PropertyMock, return_value=["2001"]):
+            await dropdown.callback(interaction)
+        interaction.response.send_message.assert_awaited_once()
+        self.assertTrue(interaction.response.send_message.call_args.kwargs.get("ephemeral"))
 
     async def test_close_modmail_thread_view_button_unauthorized(self):
         view = CloseModmailThreadView(self.bot, self.repo)
@@ -744,6 +959,7 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
 
         interaction.response.send_message.assert_awaited_once()
         self.assertIn("permission", interaction.response.send_message.call_args.args[0])
+        self.assertTrue(interaction.response.send_message.call_args.kwargs.get("ephemeral"))
         mock_close.assert_not_called()
 
     async def test_slash_command_close_in_thread_unauthorized(self):
@@ -766,10 +982,11 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
         self.repo.get_modmail.return_value = mail
 
         with patch("extensions.moderation.modmail.close_and_archive_modmail", new_callable=AsyncMock) as mock_close:
-            await cog.close_modmail.callback(cog, ctx)
+            await cast(Any, cog.close_modmail.callback)(cog, ctx)
 
         interaction_call = ctx.response.send_message.call_args
         self.assertIn("permission", interaction_call.args[0])
+        self.assertTrue(interaction_call.kwargs.get("ephemeral"))
         mock_close.assert_not_called()
 
     async def test_slash_command_close_in_guild_non_thread_does_not_fall_back_to_user_dm(self):
@@ -792,8 +1009,9 @@ class TestCloseAndArchiveModmail(unittest.IsolatedAsyncioTestCase):
         self.repo.get_modmail.side_effect = fake_get_modmail
 
         with patch("extensions.moderation.modmail.close_and_archive_modmail", new_callable=AsyncMock) as mock_close:
-            await cog.close_modmail.callback(cog, ctx)
+            await cast(Any, cog.close_modmail.callback)(cog, ctx)
 
         interaction_call = ctx.response.send_message.call_args
         self.assertIn("No active modmail session or thread found", interaction_call.args[0])
+        self.assertTrue(interaction_call.kwargs.get("ephemeral"))
         mock_close.assert_not_called()

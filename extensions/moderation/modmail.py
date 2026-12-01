@@ -1,17 +1,20 @@
+import asyncio
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 import inspect
 import io
-from typing import Any
+import time
+from typing import Any, cast
 import uuid as _uuid
 
 import discord
 from discord.ext import commands
 from discord.utils import escape_markdown, get_or_fetch
+from sqlalchemy.exc import IntegrityError
 
 from utils import Bot, ButtonConfirm, CustomLogger, SettingsEnum
 
-from .channel_exporter import export_and_archive_channel
+from .channel_exporter import MAX_ATTACHMENT_SIZE, export_and_archive_channel
 from .models import Infractions, Modmail
 from .repository import InfractionsRepository, ModmailRepository
 
@@ -25,6 +28,27 @@ __all__ = [
     "close_and_archive_modmail",
     "setup",
 ]
+
+OWNER_WARN_COOLDOWN_SECONDS = 3600.0
+_user_locks: dict[int, asyncio.Lock] = {}
+
+
+def _get_user_lock(user_id: int) -> asyncio.Lock:
+    lock = _user_locks.get(user_id)
+    if lock is None:
+        lock = asyncio.Lock()
+        _user_locks[user_id] = lock
+    return lock
+
+
+def _log_warning(bot: Any, message: str) -> None:
+    logger = getattr(bot, "logger", None)
+    if logger is not None and hasattr(logger, "warning"):
+        logger.warning(message)
+
+
+async def _fetch_entity(obj: Any, attr: str, entity_id: int) -> Any:
+    return await get_or_fetch(obj, attr, entity_id, default=None)  # type: ignore[call-overload]
 
 
 def _first_int(uuid: str) -> int:
@@ -91,9 +115,9 @@ async def _get_thread_by_id(
     thread = guild.get_thread(thread_id)
     if thread is not None:
         return thread
-    thread = await get_or_fetch(bot, "channel", thread_id, default=None)
-    if thread is not None:
-        return thread
+    fetched = await _fetch_entity(bot, "channel", thread_id)
+    if fetched is not None:
+        return fetched
     if modmail_channel is not None and hasattr(modmail_channel, "threads"):
         return discord.utils.get(modmail_channel.threads, id=thread_id)
     return None
@@ -125,7 +149,7 @@ async def _resolve_modmail_thread(
 
     user_name = None
     if not mail.anon:
-        user = await get_or_fetch(bot, "user", mail.user_id, default=None)
+        user = await _fetch_entity(bot, "user", mail.user_id)
         user_name = user.name if user else None
 
     target_name = _modmail_thread_name(mail, user_name)
@@ -141,6 +165,7 @@ def _closure_message(mail: Modmail, closer: discord.User | discord.Member, close
 
 
 async def _send_closure_transcript(
+    bot: Bot,
     modmail_channel: discord.TextChannel | None,
     thread_name: str,
     transcript_html: str | None,
@@ -149,24 +174,25 @@ async def _send_closure_transcript(
     """Posts exported HTML transcript file to modmail_channel if present."""
     if not transcript_html or modmail_channel is None:
         return
-    filename = f"{thread_name}.html"
-    file = discord.File(fp=io.StringIO(transcript_html), filename=filename)
+    safe_name = thread_name.replace("/", "_").replace("\\", "_").replace("\x00", "")
+    filename = f"{safe_name}.html"
+    file = discord.File(fp=io.BytesIO(transcript_html.encode("utf-8")), filename=filename)
     summary_msg = f"Modmail transcript for **{thread_name}** (Archive ID: `{archive_id}`)"
     try:
         await modmail_channel.send(content=summary_msg, file=file)
-    except Exception:
-        pass
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        _log_warning(bot, f"Failed to send closure transcript for {thread_name}: {exc}")
 
 
 async def _notify_user_closure(bot: Bot, guild_name: str, user_id: int) -> None:
     """Sends a closure notification DM to the user when staff closes modmail."""
-    user = await get_or_fetch(bot, "user", user_id, default=None)
+    user = await _fetch_entity(bot, "user", user_id)
     if user is None:
         return
     try:
         await user.send(f"Your modmail with **{escape_markdown(guild_name)}** has been closed by staff.")
-    except Exception:
-        pass
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        _log_warning(bot, f"Could not notify user {user_id} of modmail closure: {exc}")
 
 
 async def _has_team_role(bot: Bot, guild: discord.Guild, member: discord.Member) -> bool:
@@ -178,7 +204,8 @@ async def _has_team_role(bot: Bot, guild: discord.Guild, member: discord.Member)
             return False
         team_role_id = setting[0].value if isinstance(setting, (tuple, list, Sequence)) else setting.value
         return any(getattr(r, "id", None) == team_role_id for r in getattr(member, "roles", []))
-    except Exception:
+    except Exception as exc:
+        _log_warning(bot, f"Failed to resolve TeamRole setting in guild {guild.id}: {exc}")
         return False
 
 
@@ -200,9 +227,9 @@ async def _can_close_modmail(
         member = guild.get_member(user.id)
     if member is None and hasattr(guild, "get_or_fetch"):
         try:
-            member = await get_or_fetch(guild, "member", user.id, default=None)
-        except Exception:
-            pass
+            member = await _fetch_entity(guild, "member", user.id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException) as exc:
+            _log_warning(bot, f"Failed to fetch member {user.id} in guild {guild.id}: {exc}")
 
     if member is None:
         return False
@@ -212,6 +239,44 @@ async def _can_close_modmail(
         return True
 
     return await _has_team_role(bot, guild, member)
+
+
+async def _resolve_closure_channel(bot: Bot, guild: discord.Guild) -> discord.TextChannel | None:
+    try:
+        setting = await bot.db.get_setting(SettingsEnum.ModmailChannel, guild)
+        if setting is not None:
+            return await _fetch_entity(guild, "channel", setting.value)
+    except Exception as exc:
+        _log_warning(bot, f"Failed to resolve ModmailChannel setting for guild {guild.id}: {exc}")
+    return None
+
+
+async def _archive_and_lock_thread(
+    bot: Bot,
+    mail: Modmail,
+    closer: discord.User | discord.Member,
+    guild: discord.Guild,
+    modmail_channel: discord.TextChannel | None,
+    thread: discord.Thread,
+    closed_by_staff: bool,
+) -> None:
+    close_msg = _closure_message(mail, closer, closed_by_staff)
+    try:
+        await thread.send(close_msg)
+    except (discord.Forbidden, discord.HTTPException) as exc:
+        _log_warning(bot, f"Failed to send closure message to thread {thread.id}: {exc}")
+
+    transcript_html, archive_id = await export_and_archive_channel(
+        bot=bot,
+        channel=thread,
+        guild=guild,
+        exported_by_id=closer.id,
+    )
+    await _send_closure_transcript(bot, modmail_channel, thread.name, transcript_html, archive_id)
+    try:
+        await thread.edit(locked=True, archived=True)
+    except (discord.Forbidden, discord.HTTPException, discord.NotFound) as exc:
+        _log_warning(bot, f"Failed to lock/archive thread {thread.id}: {exc}")
 
 
 async def close_and_archive_modmail(
@@ -225,45 +290,23 @@ async def close_and_archive_modmail(
     Notifies thread, archives and exports HTML transcript, sends transcript file
     to modmail_channel, locks & archives thread, and deletes the Modmail DB record.
     """
-    guild = bot.get_guild(mail.guild_id)
-    if guild is None:
-        guild = await get_or_fetch(bot, "guild", mail.guild_id, default=None)
-    if guild is None:
+    async with _get_user_lock(mail.user_id):
+        guild = bot.get_guild(mail.guild_id)
+        if guild is None:
+            guild = await _fetch_entity(bot, "guild", mail.guild_id)
+        if guild is None:
+            await modmail_repo.delete_modmail(uuid=mail.uuid)
+            return
+
+        modmail_channel = await _resolve_closure_channel(bot, guild)
+        thread = await _resolve_modmail_thread(bot, mail, guild, modmail_channel)
+        if thread is not None:
+            await _archive_and_lock_thread(bot, mail, closer, guild, modmail_channel, thread, closed_by_staff)
+
         await modmail_repo.delete_modmail(uuid=mail.uuid)
-        return
 
-    modmail_channel = None
-    try:
-        setting = await bot.db.get_setting(SettingsEnum.ModmailChannel, guild)
-        if setting is not None:
-            modmail_channel = await get_or_fetch(guild, "channel", setting.value, default=None)
-    except Exception:
-        pass
-
-    thread = await _resolve_modmail_thread(bot, mail, guild, modmail_channel)
-    if thread is not None:
-        close_msg = _closure_message(mail, closer, closed_by_staff)
-        try:
-            await thread.send(close_msg)
-        except Exception:
-            pass
-
-        transcript_html, archive_id = await export_and_archive_channel(
-            bot=bot,
-            channel=thread,
-            guild=guild,
-            exported_by_id=closer.id,
-        )
-        await _send_closure_transcript(modmail_channel, thread.name, transcript_html, archive_id)
-        try:
-            await thread.edit(locked=True, archived=True)
-        except Exception:
-            pass
-
-    await modmail_repo.delete_modmail(uuid=mail.uuid)
-
-    if closed_by_staff:
-        await _notify_user_closure(bot, guild.name, mail.user_id)
+        if closed_by_staff:
+            await _notify_user_closure(bot, guild.name, mail.user_id)
 
 
 class CloseModmailThreadView(discord.ui.View):
@@ -280,7 +323,11 @@ class CloseModmailThreadView(discord.ui.View):
         custom_id="modmail__close_thread_button",
     )
     async def close_thread_button(self, button: discord.ui.Button, interaction: discord.Interaction):
-        bot = self.bot or getattr(interaction.client, "bot", interaction.client)
+        if interaction.user is None:
+            return
+        bot: Bot = (
+            self.bot if self.bot is not None else cast(Bot, getattr(interaction.client, "bot", interaction.client))
+        )
         modmail_repo = self.modmail_repo or ModmailRepository(bot.db.session_maker)
 
         mail = await modmail_repo.get_modmail(thread_id=interaction.channel_id)
@@ -306,7 +353,9 @@ class CloseModmailThreadView(discord.ui.View):
 
 
 class EndModmailView(discord.ui.View):
-    def __init__(self, author: discord.User, client: Bot, modmail_repo: ModmailRepository | None = None):
+    def __init__(
+        self, author: discord.User | discord.Member, client: Bot, modmail_repo: ModmailRepository | None = None
+    ):
         super().__init__(timeout=30, disable_on_timeout=True)
         self.author = author
         self.client = client
@@ -323,7 +372,7 @@ class EndModmailView(discord.ui.View):
 
         guild = self.client.get_guild(mail.guild_id)
         if guild is None:
-            guild = await get_or_fetch(self.client, "guild", mail.guild_id, default=None)
+            guild = await _fetch_entity(self.client, "guild", mail.guild_id)
         guild_name = guild.name if guild else "the guild"
 
         button.label = "Stopped Modmailing"
@@ -345,13 +394,19 @@ class EndModmailView(discord.ui.View):
 
 class GuildSelectDropdown(discord.ui.Select):
     def __init__(
-        self, client_: Bot, author: discord.User, anonymous: bool, modmail_repo: ModmailRepository | None = None
+        self,
+        client_: Bot,
+        author: discord.User | discord.Member,
+        anonymous: bool,
+        modmail_repo: ModmailRepository | None = None,
+        guilds: Sequence[discord.Guild] | None = None,
     ):
         self.client = client_
         self.modmail_repo = modmail_repo or ModmailRepository(client_.db.session_maker)
         self.author = author
         self.anon = anonymous
-        options = [discord.SelectOption(label=guild.name, value=str(guild.id)) for guild in author.mutual_guilds]
+        candidate_guilds = list(guilds) if guilds is not None else list(author.mutual_guilds)
+        options = [discord.SelectOption(label=guild.name[:100], value=str(guild.id)) for guild in candidate_guilds[:25]]
         super().__init__(
             placeholder="Choose the guild to modmail with!",
             min_values=1,
@@ -360,32 +415,46 @@ class GuildSelectDropdown(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction):
-        response = int(self.values[0])
-        mail = await self.modmail_repo.get_modmail(user=self.author)
-        if mail:
-            response = mail.guild_id
-        guild = self.client.get_guild(response)
-        if guild is None:
-            guild = await get_or_fetch(self.client, "guild", response, default=None)
-        if guild and mail and mail.guild_id == guild.id:
-            view = EndModmailView(self.author, self.client, self.modmail_repo)
-            await interaction.response.send_message(
-                f"You are still chatting with **{escape_markdown(guild.name)}**", view=view
-            )
-        elif guild:
-            uuid = str(_uuid.uuid4())
-            await self.modmail_repo.create_modmail(self.author, guild, uuid, self.anon)
-            await interaction.response.send_message(
-                f"You are now chatting with **{escape_markdown(guild.name)}**!", ephemeral=True
-            )
+        if not self.values:
+            return
+        response = int(str(self.values[0]))
+        async with _get_user_lock(self.author.id):
+            mail = await self.modmail_repo.get_modmail(user=self.author)
+            if mail:
+                response = mail.guild_id
+            guild = self.client.get_guild(response)
+            if guild is None:
+                guild = await _fetch_entity(self.client, "guild", response)
+            if guild and mail and mail.guild_id == guild.id:
+                view = EndModmailView(self.author, self.client, self.modmail_repo)
+                await interaction.response.send_message(
+                    f"You are still chatting with **{escape_markdown(guild.name)}**", view=view, ephemeral=True
+                )
+            elif guild:
+                uuid = str(_uuid.uuid4())
+                try:
+                    await self.modmail_repo.create_modmail(self.author, guild, uuid, self.anon)
+                except IntegrityError:
+                    await interaction.response.send_message(
+                        "You already have an active modmail session!", ephemeral=True
+                    )
+                    return
+                await interaction.response.send_message(
+                    f"You are now chatting with **{escape_markdown(guild.name)}**!", ephemeral=True
+                )
 
 
 class GuildSelectView(discord.ui.View):
     def __init__(
-        self, client: Bot, author: discord.User, anonymous: bool, modmail_repo: ModmailRepository | None = None
+        self,
+        client: Bot,
+        author: discord.User | discord.Member,
+        anonymous: bool,
+        modmail_repo: ModmailRepository | None = None,
+        guilds: Sequence[discord.Guild] | None = None,
     ):
         super().__init__(timeout=30, disable_on_timeout=True)
-        self.add_item(GuildSelectDropdown(client, author, anonymous, modmail_repo))
+        self.add_item(GuildSelectDropdown(client, author, anonymous, modmail_repo, guilds=guilds))
 
 
 def _is_interaction_done(interaction: discord.Interaction) -> bool:
@@ -415,7 +484,9 @@ def _resolve_info_text(custom_text: str | None, base_text: str, message: discord
     return text
 
 
-async def _create_ticket_thread(modmail_channel: discord.TextChannel, name: str) -> discord.Thread | None:
+async def _create_ticket_thread(
+    modmail_channel: discord.TextChannel, name: str, bot: Any = None
+) -> discord.Thread | None:
     target_name = f"Thread for {escape_markdown(name)}"
     create_fn = getattr(modmail_channel, "create_thread", None)
     if callable(create_fn):
@@ -423,7 +494,8 @@ async def _create_ticket_thread(modmail_channel: discord.TextChannel, name: str)
             return await create_fn(name=target_name, auto_archive_duration=4320)
         except TypeError:
             return await create_fn(name=target_name)
-        except Exception:
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _log_warning(bot, f"Failed to create ticket thread {target_name}: {exc}")
             return None
 
     send_fn = getattr(modmail_channel, "send", None)
@@ -432,7 +504,8 @@ async def _create_ticket_thread(modmail_channel: discord.TextChannel, name: str)
             msg = await send_fn(f"Creating {target_name}")
             if hasattr(msg, "create_thread"):
                 return await msg.create_thread(name=target_name, auto_archive_duration=4320)
-        except Exception:
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            _log_warning(bot, f"Failed to create ticket thread via starter message for {target_name}: {exc}")
             return None
     return None
 
@@ -445,7 +518,7 @@ async def _defer_interaction(interaction: discord.Interaction) -> None:
             res = defer_fn(ephemeral=True)
             if inspect.isawaitable(res):
                 await res
-        except Exception:
+        except (discord.InteractionResponded, discord.HTTPException, discord.NotFound):
             pass
 
 
@@ -469,13 +542,33 @@ class ModerationQuickTicketView(discord.ui.View):
         self.bot = bot
         self.infractions_repo = infractions_repo
         self.modmail_repo = modmail_repo
-        if self.children and len(self.children) > 0:
+        if self.children and isinstance(self.children[0], discord.ui.Button):
             self.children[0].label = ""
+
+    def _build_opened_ticket_view(
+        self,
+        client: Bot,
+        modmail_repo: ModmailRepository,
+    ) -> "ModerationQuickTicketView":
+        """Creates a fresh view instance with the ticket button disabled so the persistent singleton is never mutated."""
+        opened_view = ModerationQuickTicketView(
+            info_text=self.info_text,
+            bot=client,
+            infractions_repo=self.infractions_repo,
+            modmail_repo=modmail_repo,
+        )
+        for child in opened_view.children:
+            if isinstance(child, discord.ui.Button) and child.custom_id == "mod_quick_ticket__open_button":
+                child.label = "Ticket Opened"
+                child.disabled = True
+        return opened_view
 
     def _get_client_and_repos(
         self, interaction: discord.Interaction
     ) -> tuple[Bot, InfractionsRepository | None, ModmailRepository | None]:
-        client = self.bot or getattr(interaction.client, "bot", interaction.client)
+        client: Bot = (
+            self.bot if self.bot is not None else cast(Bot, getattr(interaction.client, "bot", interaction.client))
+        )
         infractions_repo = self.infractions_repo
         if infractions_repo is None and hasattr(client, "db") and hasattr(client.db, "session_maker"):
             infractions_repo = InfractionsRepository(client.db.session_maker)
@@ -543,7 +636,7 @@ class ModerationQuickTicketView(discord.ui.View):
         client: Bot,
         modmail_repo: ModmailRepository | None,
     ) -> bool:
-        if modmail_repo is None:
+        if modmail_repo is None or interaction.user is None:
             return False
         existing_mail = await modmail_repo.get_modmail(user=interaction.user)
         if existing_mail is None:
@@ -565,21 +658,24 @@ class ModerationQuickTicketView(discord.ui.View):
         if hasattr(client, "db") and hasattr(client.db, "get_setting"):
             try:
                 setting = await client.db.get_setting(SettingsEnum.ModmailChannel, guild)
-            except Exception:
+            except Exception as exc:
+                _log_warning(client, f"Failed to fetch ModmailChannel setting for guild {guild.id}: {exc}")
                 setting = None
 
         if not setting:
             return None
 
         channel_id = setting[0].value if isinstance(setting, (tuple, list, Sequence)) else setting.value
-        modmail_channel = None
+        modmail_channel: discord.TextChannel | None = None
         if hasattr(guild, "get_or_fetch"):
             try:
                 modmail_channel = await guild.get_or_fetch(discord.TextChannel, channel_id, default=None)
             except (TypeError, AttributeError):
                 pass
         if modmail_channel is None and hasattr(guild, "get_channel"):
-            modmail_channel = guild.get_channel(channel_id)
+            fetched = guild.get_channel(channel_id)
+            if isinstance(fetched, discord.TextChannel):
+                modmail_channel = fetched
         return modmail_channel
 
     async def _create_quick_ticket(
@@ -591,26 +687,31 @@ class ModerationQuickTicketView(discord.ui.View):
         modmail_channel: discord.TextChannel,
         case_id: int,
         infraction: Infractions,
-        button: discord.ui.Button,
     ) -> None:
-        thread = await _create_ticket_thread(modmail_channel, interaction.user.name)
+        if interaction.user is None:
+            return
+        thread = await _create_ticket_thread(modmail_channel, interaction.user.name, bot=client)
         if thread is None:
             await self._send_ephemeral(interaction, "Failed to create a ticket thread. Please try again later.")
             return
 
         ticket_uuid = str(_uuid.uuid4())
-        await modmail_repo.create_modmail(
-            user=interaction.user,
-            guild=guild,
-            uuid=ticket_uuid,
-            anonymous=False,
-            thread_id=thread.id,
-        )
+        try:
+            await modmail_repo.create_modmail(
+                user=interaction.user,
+                guild=guild,
+                uuid=ticket_uuid,
+                anonymous=False,
+                thread_id=thread.id,
+            )
+        except IntegrityError:
+            await self._send_ephemeral(interaction, "You already have an open modmail session!")
+            return
 
         context_embed = discord.Embed(
             title=f"Moderation Ticket — Case #{case_id} ({infraction.infraction})",
             color=discord.Color.dark_magenta(),
-            timestamp=datetime.now(),
+            timestamp=datetime.now(UTC),
         )
         context_embed.add_field(
             name="User",
@@ -631,13 +732,12 @@ class ModerationQuickTicketView(discord.ui.View):
 
         await thread.send(embeds=embeds, view=CloseModmailThreadView(client, modmail_repo))
 
-        button.label = "Ticket Opened"
-        button.disabled = True
+        disabled_view = self._build_opened_ticket_view(client, modmail_repo)
         try:
             if interaction.message:
-                await interaction.message.edit(view=self)
-        except Exception:
-            pass
+                await interaction.message.edit(view=disabled_view)
+        except (discord.Forbidden, discord.HTTPException, discord.NotFound) as exc:
+            _log_warning(client, f"Failed to disable quick ticket button on DM message: {exc}")
 
         await self._send_ephemeral(
             interaction,
@@ -662,6 +762,8 @@ class ModerationQuickTicketView(discord.ui.View):
         custom_id="mod_quick_ticket__open_button",
     )
     async def open_ticket_button(self, button: discord.ui.Button, interaction: discord.Interaction):
+        if interaction.user is None:
+            return
         await _defer_interaction(interaction)
         client, infractions_repo, modmail_repo = self._get_client_and_repos(interaction)
 
@@ -673,34 +775,39 @@ class ModerationQuickTicketView(discord.ui.View):
         if infraction is None:
             return await self._send_ephemeral(interaction, "Could not find the moderation case in the database.")
 
+        if infraction.user_id != interaction.user.id:
+            return await self._send_ephemeral(
+                interaction, "You are not authorized to open a ticket for this moderation case."
+            )
+
         guild = await self._resolve_guild(client, infraction.guild)
         if guild is None:
             return await self._send_ephemeral(
                 interaction, "Could not find the server associated with this moderation case."
             )
 
-        if await self._check_existing_mail(interaction, client, modmail_repo):
-            return
+        async with _get_user_lock(interaction.user.id):
+            if await self._check_existing_mail(interaction, client, modmail_repo):
+                return
 
-        modmail_channel = await self._resolve_modmail_channel(client, guild)
-        if modmail_channel is None:
-            return await self._send_ephemeral(
-                interaction, f"Modmail is not configured on **{escape_markdown(guild.name)}**."
+            modmail_channel = await self._resolve_modmail_channel(client, guild)
+            if modmail_channel is None:
+                return await self._send_ephemeral(
+                    interaction, f"Modmail is not configured on **{escape_markdown(guild.name)}**."
+                )
+
+            if modmail_repo is None:
+                return await self._send_ephemeral(interaction, "Database error: modmail repository is unavailable.")
+
+            await self._create_quick_ticket(
+                interaction=interaction,
+                client=client,
+                modmail_repo=modmail_repo,
+                guild=guild,
+                modmail_channel=modmail_channel,
+                case_id=case_id,
+                infraction=infraction,
             )
-
-        if modmail_repo is None:
-            return await self._send_ephemeral(interaction, "Database error: modmail repository is unavailable.")
-
-        await self._create_quick_ticket(
-            interaction=interaction,
-            client=client,
-            modmail_repo=modmail_repo,
-            guild=guild,
-            modmail_channel=modmail_channel,
-            case_id=case_id,
-            infraction=infraction,
-            button=button,
-        )
 
 
 class ModMail(commands.Cog):
@@ -708,6 +815,7 @@ class ModMail(commands.Cog):
         self.client: Bot = client
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
         self.modmail_repo = modmail_repo or ModmailRepository(self.client.db.session_maker)
+        self._owner_warn_cooldowns: dict[int, float] = {}
 
     @commands.Cog.listener("on_ready", once=True)
     async def on_ready(self):
@@ -723,32 +831,62 @@ class ModMail(commands.Cog):
         },
     )
 
+    async def _get_configured_mutual_guilds(self, author: discord.User | discord.Member) -> list[discord.Guild]:
+        mutual = list(getattr(author, "mutual_guilds", []))
+        if not mutual:
+            return []
+        if not hasattr(self.client, "db") or not hasattr(self.client.db, "get_setting"):
+            return mutual[:25]
+        configured: list[discord.Guild] = []
+        for guild in mutual:
+            setting = await self.client.db.get_setting(SettingsEnum.ModmailChannel, guild)
+            if setting is not None:
+                configured.append(guild)
+                if len(configured) >= 25:
+                    break
+        return configured
+
     @modmail_group.command(name="create", description="Start a new modmail chat.")
     @discord.commands.option(
         name="anonymous", description="Do you want to be anonymous in this modmail?", input_type=bool, default=False
     )
     async def create_modmail(self, ctx: discord.ApplicationContext, anonymous: bool):
-        mail = await self.modmail_repo.get_modmail(user=ctx.author)
-        if mail:
-            guild: discord.Guild = await get_or_fetch(self.client, "guild", mail.guild_id, default=None)
-            guild_name = guild.name if guild else str(mail.guild_id)
-            view = EndModmailView(ctx.author, self.client, self.modmail_repo)
-            msg = (
-                "You are still chatting with this guild!"
-                if ctx.guild and ctx.guild.id == mail.guild_id
-                else f"You are still chatting with **{escape_markdown(guild_name)}**!"
-            )
-            return await ctx.response.send_message(msg, view=view, ephemeral=True)
+        async with _get_user_lock(ctx.author.id):
+            mail = await self.modmail_repo.get_modmail(user=ctx.author)
+            if mail:
+                guild: discord.Guild | None = await _fetch_entity(self.client, "guild", mail.guild_id)
+                guild_name = guild.name if guild else str(mail.guild_id)
+                view = EndModmailView(ctx.author, self.client, self.modmail_repo)
+                msg = (
+                    "You are still chatting with this guild!"
+                    if ctx.guild and ctx.guild.id == mail.guild_id
+                    else f"You are still chatting with **{escape_markdown(guild_name)}**!"
+                )
+                return await ctx.response.send_message(msg, view=view, ephemeral=True)
 
-        if ctx.guild:
-            uuid = str(_uuid.uuid4())
-            await self.modmail_repo.create_modmail(ctx.author, ctx.guild, uuid, anonymous)
+            if ctx.guild:
+                uuid = str(_uuid.uuid4())
+                try:
+                    await self.modmail_repo.create_modmail(ctx.author, ctx.guild, uuid, anonymous)
+                except IntegrityError:
+                    return await ctx.response.send_message(
+                        "You already have an active modmail session!", ephemeral=True
+                    )
+                return await ctx.response.send_message(
+                    "A new modmail will be created. Please check your DM's", ephemeral=True
+                )
+
+            available_guilds = await self._get_configured_mutual_guilds(ctx.author)
+            if not available_guilds:
+                return await ctx.response.send_message(
+                    "No mutual servers with Modmail configured were found.", ephemeral=True
+                )
+            select_view = GuildSelectView(
+                self.client, ctx.author, anonymous, self.modmail_repo, guilds=available_guilds
+            )
             return await ctx.response.send_message(
-                "A new modmail will be created. Please check your DM's", ephemeral=True
+                "With which guild do you want to modmail?", ephemeral=True, view=select_view
             )
-
-        view = GuildSelectView(self.client, ctx.author, anonymous, self.modmail_repo)
-        return await ctx.response.send_message("With which guild do you want to modmail?", ephemeral=True, view=view)
 
     @modmail_group.command(name="end", description="Stop a modmail chat.")
     async def end_modmail(self, ctx: discord.ApplicationContext):
@@ -756,7 +894,7 @@ class ModMail(commands.Cog):
         if mail is None or mail.user_id is None:
             return await ctx.response.send_message("You are not chatting with any guild!", ephemeral=True)
 
-        guild: discord.Guild = await get_or_fetch(self.client, "guild", mail.guild_id, default=None)
+        guild: discord.Guild | None = await _fetch_entity(self.client, "guild", mail.guild_id)
         guild_name = guild.name if guild else "the guild"
         view = ButtonConfirm(cancel_title=f"You continue to mail with **{escape_markdown(guild_name)}**!")
         msg = await ctx.response.send_message(
@@ -785,6 +923,10 @@ class ModMail(commands.Cog):
         closed_by_staff = False
 
         if ctx.guild:
+            if ctx.channel is None:
+                return await ctx.response.send_message(
+                    "No active modmail session or thread found to close!", ephemeral=True
+                )
             mail = await self.modmail_repo.get_modmail(thread_id=ctx.channel.id)
             if mail is not None:
                 closed_by_staff = ctx.author.id != mail.user_id
@@ -810,27 +952,41 @@ class ModMail(commands.Cog):
             closed_by_staff=closed_by_staff,
         )
 
+    async def _lookup_mail_from_footer(self, footer: str, guild_id: int) -> Modmail | None:
+        if footer.startswith("UUID: "):
+            return await self.modmail_repo.get_modmail(
+                uuid=footer.removeprefix("UUID: ").strip(),
+                guild_id=guild_id,
+            )
+        if footer.startswith("Member ID: "):
+            user_id_str = footer.removeprefix("Member ID: ").strip()
+            if user_id_str.isdigit():
+                return await self.modmail_repo.get_modmail(
+                    user=discord.Object(id=int(user_id_str)),
+                    guild_id=guild_id,
+                )
+        return None
+
     async def _find_mail_fallback(self, thread: discord.Thread) -> Modmail | None:
-        if not hasattr(thread, "history"):
+        if not hasattr(thread, "history") or self.client.user is None or thread.guild is None:
             return None
+        bot_id = self.client.user.id
+        thread_guild_id = thread.guild.id
         async for message in thread.history(limit=50):
+            if message.author is None or message.author.id != bot_id:
+                continue
             if not message.embeds or not message.embeds[0].footer or not message.embeds[0].footer.text:
                 continue
-            footer = message.embeds[0].footer.text
-            mail = None
-            if footer.startswith("UUID: "):
-                mail = await self.modmail_repo.get_modmail(uuid=footer.removeprefix("UUID: ").strip())
-            elif footer.startswith("Member ID: "):
-                user_id_str = footer.removeprefix("Member ID: ").strip()
-                if user_id_str.isdigit():
-                    mail = await self.modmail_repo.get_modmail(user=discord.Object(id=int(user_id_str)))
-            if mail is not None:
+            mail = await self._lookup_mail_from_footer(message.embeds[0].footer.text, thread_guild_id)
+            if mail is not None and mail.guild_id == thread_guild_id:
                 await self.modmail_repo.update_thread_id(mail.uuid, thread.id)
                 mail.thread_id = thread.id
                 return mail
         return None
 
     async def _handle_guild_message(self, msg: discord.Message) -> None:
+        if msg.guild is None:
+            return
         if not isinstance(msg.channel, discord.Thread) and getattr(msg.channel, "type", None) not in (
             discord.ChannelType.public_thread,
             discord.ChannelType.private_thread,
@@ -842,18 +998,19 @@ class ModMail(commands.Cog):
             return
 
         parent_id = getattr(msg.channel, "parent_id", None)
-        if parent_id is None and getattr(msg.channel, "parent", None) is not None:
-            parent_id = msg.channel.parent.id
-        if parent_id is not None and parent_id != setting.value:
+        parent = getattr(msg.channel, "parent", None)
+        if parent_id is None and parent is not None:
+            parent_id = getattr(parent, "id", None)
+        if parent_id is None or parent_id != setting.value:
             return
 
         mail = await self.modmail_repo.get_modmail(thread_id=msg.channel.id)
-        if mail is None:
+        if mail is None and isinstance(msg.channel, discord.Thread):
             mail = await self._find_mail_fallback(msg.channel)
-        if mail is None:
+        if mail is None or mail.guild_id != msg.guild.id:
             return
 
-        user = await get_or_fetch(self.client, "user", mail.user_id, default=None)
+        user = await _fetch_entity(self.client, "user", mail.user_id)
         if user is None:
             await msg.reply("User could not be found!\nMaybe they've deleted their account.")
             return
@@ -866,7 +1023,13 @@ class ModMail(commands.Cog):
             footer=discord.EmbedFooter(text=f"Member ID: {msg.author.id}"),
             timestamp=msg.created_at,
         )
-        await user.send(embed=embed, files=files or None)
+        try:
+            await user.send(embed=embed, files=files)
+        except discord.Forbidden:
+            await msg.reply("Could not deliver message: the user has DMs disabled or blocked the bot.")
+        except discord.HTTPException as exc:
+            self.logger.warning(f"Failed to forward staff message to user {mail.user_id}: {exc}")
+            await msg.reply("Failed to deliver message to the user due to a Discord error.")
 
     async def _get_or_create_thread(
         self,
@@ -892,23 +1055,41 @@ class ModMail(commands.Cog):
         mail.thread_id = new_thread.id
         return new_thread, True
 
+    async def _notify_owner_outdated_channel(self, guild: discord.Guild) -> None:
+        if not guild.owner:
+            return
+        now = time.monotonic()
+        last_warned = self._owner_warn_cooldowns.get(guild.id)
+        if last_warned is not None and (now - last_warned) < OWNER_WARN_COOLDOWN_SECONDS:
+            return
+        self._owner_warn_cooldowns[guild.id] = now
+        try:
+            await guild.owner.send("Your modmail setting is outdated, please update it!")
+        except (discord.Forbidden, discord.HTTPException) as exc:
+            self.logger.warning(f"Could not notify owner of guild {guild.id} about outdated modmail channel: {exc}")
+
+    async def _validate_dm_attachments(self, msg: discord.Message) -> bool:
+        for attachment in msg.attachments:
+            if attachment.size is not None and attachment.size >= MAX_ATTACHMENT_SIZE:
+                await msg.channel.send(
+                    f"## Error\nYour file ({escape_markdown(attachment.filename)}) is to large to be send!\n"
+                    "Maximum to be sent are 10MB"
+                )
+                return False
+        return True
+
     async def _handle_dm_message(self, msg: discord.Message) -> None:
         mail = await self.modmail_repo.get_modmail(user=msg.author)
         if mail is None:
             await msg.author.send(f"If you want to modmail with someone please use first {self.create_modmail.mention}")
             return
 
-        guild = await get_or_fetch(self.client, "guild", mail.guild_id, default=None)
+        guild: discord.Guild | None = await _fetch_entity(self.client, "guild", mail.guild_id)
         if guild is None:
             return
 
-        for attachment in msg.attachments:
-            if attachment.size is not None and attachment.size >= 10000000:
-                await msg.channel.send(
-                    f"## Error\nYour file ({escape_markdown(attachment.filename)}) is to large to be send!\n"
-                    "Maximum to be sent are 10MB"
-                )
-                return
+        if not await self._validate_dm_attachments(msg):
+            return
 
         try:
             modmail_setting = await self.client.db.get_setting(SettingsEnum.ModmailChannel, guild)
@@ -923,10 +1104,9 @@ class ModMail(commands.Cog):
             )
             return
 
-        modmail_channel: discord.TextChannel = await get_or_fetch(guild, "channel", modmail_setting.value, default=None)
+        modmail_channel: discord.TextChannel | None = await _fetch_entity(guild, "channel", modmail_setting.value)
         if modmail_channel is None:
-            if guild.owner:
-                await guild.owner.send("Your modmail setting is outdated, please update it!")
+            await self._notify_owner_outdated_channel(guild)
             return
 
         thread, is_new = await self._get_or_create_thread(mail, guild, modmail_channel, msg.author)
@@ -935,11 +1115,11 @@ class ModMail(commands.Cog):
         if is_new:
             await thread.send(
                 embed=embed,
-                files=files or None,
+                files=files,
                 view=CloseModmailThreadView(self.client, self.modmail_repo),
             )
         else:
-            await thread.send(embed=embed, files=files or None)
+            await thread.send(embed=embed, files=files)
 
     @commands.Cog.listener("on_message")
     async def on_modmail(self, msg: discord.Message):

@@ -224,11 +224,17 @@ class TestModerationQuickTicket(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Reason", field_dict)
         self.assertEqual(field_dict["Reason"], "Violating community rules")
 
-        # 4. Button disabled and label updated
-        ticket_btn_after = get_button(view, 1)
-        self.assertTrue(ticket_btn_after.disabled)
-        self.assertEqual(ticket_btn_after.label, "Ticket Opened")
-        msg.edit.assert_awaited_once_with(view=view)
+        # 4. Persistent singleton view is NOT mutated; message edited with fresh disabled copy
+        singleton_btn = get_button(view, 1)
+        self.assertFalse(singleton_btn.disabled)
+        self.assertEqual(singleton_btn.label, "Open Modmail Ticket")
+        msg.edit.assert_awaited_once()
+        edited_view = msg.edit.call_args.kwargs["view"]
+        self.assertIsInstance(edited_view, ModerationQuickTicketView)
+        self.assertIsNot(edited_view, view)
+        edited_btn = get_button(edited_view, 1)
+        self.assertTrue(edited_btn.disabled)
+        self.assertEqual(edited_btn.label, "Ticket Opened")
 
         # 5. User confirmation sent ephemerally via followup
         interaction.followup.send.assert_awaited_once()
@@ -485,18 +491,44 @@ class TestModerationQuickTicket(unittest.IsolatedAsyncioTestCase):
             "Failed to create a ticket thread. Please try again later.", ephemeral=True
         )
 
-    async def test_on_ready_registers_persistent_view_on_both_cogs(self):
-        mod_events = ModerationEvents(self.mock_client, infractions_repo=self.infractions_repo)
-        await mod_events.on_ready()
+    async def test_open_modmail_ticket_rejects_different_user(self):
+        case_id = await self.infractions_repo.create_infraction(
+            user=self.user,
+            infraction=InfractionsEnum.Ban,
+            reason="Violating rules",
+            guild=self.guild,
+        )
 
-        self.mock_client.add_view.assert_called()
-        last_view = self.mock_client.add_view.call_args.args[0]
-        self.assertIsInstance(last_view, ModerationQuickTicketView)
+        other_user = create_mock_user(user_id=999999, name="AttackerUser")
+        view = ModerationQuickTicketView(
+            bot=self.mock_client,
+            infractions_repo=self.infractions_repo,
+            modmail_repo=self.modmail_repo,
+        )
 
-        self.mock_client.add_view.reset_mock()
+        dm_embed = discord.Embed(title="Ban")
+        dm_embed.set_footer(text=f"Case ID: {case_id}")
+        msg = MagicMock(spec=discord.Message)
+        msg.embeds = [dm_embed]
+        interaction = create_mock_interaction(user=other_user, message=msg)
+
+        await get_button(view, 1).callback(interaction)
+
+        interaction.response.defer.assert_awaited_once_with(ephemeral=True)
+        self.modmail_channel.create_thread.assert_not_called()
+        interaction.followup.send.assert_awaited_once_with(
+            "You are not authorized to open a ticket for this moderation case.", ephemeral=True
+        )
+        self.assertIsNone(await self.modmail_repo.get_modmail(user=other_user))
+
+    async def test_on_ready_registers_persistent_views_only_in_modmail(self):
+        # ModerationEvents must not duplicate persistent view registration
+        self.assertFalse(hasattr(ModerationEvents, "on_ready"))
+
         modmail_cog = ModMail(self.mock_client, modmail_repo=self.modmail_repo)
         await modmail_cog.on_ready()
 
         registered_views = [call.args[0] for call in self.mock_client.add_view.call_args_list]
+        self.assertEqual(len(registered_views), 2)
         self.assertTrue(any(isinstance(v, ModerationQuickTicketView) for v in registered_views))
         self.assertTrue(any(isinstance(v, CloseModmailThreadView) for v in registered_views))
