@@ -1,3 +1,4 @@
+import hashlib
 import random
 import time
 
@@ -7,16 +8,26 @@ from pycord import multicog as pycog
 
 from utils import Bot, CustomLogger, is_team
 
-from .models import format_scales, get_guild_id
+from .models import MAX_TRANSACTION_AMOUNT, format_scales, get_guild_id
 from .repository import EconomyRepository
 
 __all__ = ["Economy", "setup"]
+
+GUILD_ONLY_CONTEXTS = {discord.InteractionContextType.guild}
+
+
+def _hash_message_content(content: str) -> bytes:
+    """Hash normalized message content so plaintext is never retained in memory."""
+    cleaned = content.strip().lower().encode("utf-8")
+    return hashlib.blake2b(cleaned, digest_size=16).digest()
 
 
 class Economy(commands.Cog):
     """Cog handling the Dragon Scales economy system."""
 
     MESSAGE_COOLDOWN_SECONDS: float = 60.0
+    MESSAGE_CACHE_TTL_SECONDS: float = 3600.0
+    MESSAGE_CACHE_MAX_SIZE: int = 10_000
     VOICE_RATE_PER_HOUR: float = 5.0
 
     def __init__(self, client: Bot, economy_repo: EconomyRepository | None = None):
@@ -24,7 +35,7 @@ class Economy(commands.Cog):
         self.logger = CustomLogger(self.qualified_name, self.client.boot_time)
         self.economy_repo = economy_repo or EconomyRepository(self.client.db.session_maker)
         self._last_message_time: dict[tuple[int, int], float] = {}
-        self._last_message_content: dict[tuple[int, int], str] = {}
+        self._last_message_content: dict[tuple[int, int], bytes] = {}
         self._voice_cache: dict[tuple[int, int], float] = {}
 
     def _should_ignore_message(self, msg: discord.Message) -> bool:
@@ -34,31 +45,48 @@ class Economy(commands.Cog):
             return True
         return False
 
-    def _is_message_spam(self, guild_id: int, user_id: int, content: str, now: float) -> bool:
+    def _is_message_spam(self, guild_id: int, user_id: int, content_hash: bytes, now: float) -> bool:
         key = (guild_id, user_id)
-        cleaned = content.strip().lower()
-        if self._last_message_content.get(key) == cleaned:
+        if self._last_message_content.get(key) == content_hash:
             return True
         last_time = self._last_message_time.get(key)
         if last_time is not None and (now - last_time) < self.MESSAGE_COOLDOWN_SECONDS:
             return True
         return False
 
+    def _prune_message_cache(self, now: float) -> None:
+        """Evict expired or excess message anti-spam cache entries to bound memory."""
+        cutoff = now - self.MESSAGE_CACHE_TTL_SECONDS
+        expired_keys = [k for k, ts in self._last_message_time.items() if ts < cutoff]
+        for k in expired_keys:
+            self._last_message_time.pop(k, None)
+            self._last_message_content.pop(k, None)
+
+        if len(self._last_message_time) > self.MESSAGE_CACHE_MAX_SIZE:
+            overflow = len(self._last_message_time) - self.MESSAGE_CACHE_MAX_SIZE
+            oldest_keys = sorted(self._last_message_time, key=self._last_message_time.__getitem__)[:overflow]
+            for k in oldest_keys:
+                self._last_message_time.pop(k, None)
+                self._last_message_content.pop(k, None)
+
     @commands.Cog.listener("on_message")
     async def on_message(self, msg: discord.Message) -> None:
-        if self._should_ignore_message(msg):
+        if self._should_ignore_message(msg) or msg.guild is None:
             return
 
-        guild_id = msg.guild.id  # type: ignore[union-attr]
+        guild_id = msg.guild.id
         user_id = msg.author.id
         now = time.monotonic()
+        content_hash = _hash_message_content(msg.content)
 
-        if self._is_message_spam(guild_id, user_id, msg.content, now):
+        if self._is_message_spam(guild_id, user_id, content_hash, now):
             return
 
         key = (guild_id, user_id)
         self._last_message_time[key] = now
-        self._last_message_content[key] = msg.content.strip().lower()
+        self._last_message_content[key] = content_hash
+        if len(self._last_message_time) > self.MESSAGE_CACHE_MAX_SIZE:
+            self._prune_message_cache(now)
 
         if random.randint(0, 1) == 1:
             await self.economy_repo.add_balance(user_id, guild_id, 1)
@@ -78,14 +106,17 @@ class Economy(commands.Cog):
 
     async def _credit_voice_time(self, user_id: int, guild_id: int, now: float) -> int:
         key = (guild_id, user_id)
-        start_time = self._voice_cache.get(key)
+        start_time = self._voice_cache.pop(key, None)
         if start_time is None:
             return 0
         elapsed = max(0.0, now - start_time)
         scales = self._calculate_voice_scales(elapsed)
         if scales > 0:
-            await self.economy_repo.add_balance(user_id, guild_id, scales)
-        self._voice_cache.pop(key, None)
+            try:
+                await self.economy_repo.add_balance(user_id, guild_id, scales)
+            except Exception:
+                self._voice_cache.setdefault(key, start_time)
+                raise
         return scales
 
     def _register_voice_member(self, member: discord.Member, guild: discord.Guild, now: float) -> None:
@@ -135,7 +166,11 @@ class Economy(commands.Cog):
                 self._voice_cache[after_key] = now
 
     @pycog.subcommand("economy")
-    @commands.slash_command(name="balance", description="View your or another member's Dragon Scales balance.")
+    @commands.slash_command(
+        name="balance",
+        description="View your or another member's Dragon Scales balance.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     @discord.option(
         "member",
         description="The member to view balance for (defaults to yourself)",
@@ -154,7 +189,11 @@ class Economy(commands.Cog):
         await ctx.response.send_message(embed=embed, ephemeral=True)
 
     @pycog.subcommand("economy")
-    @commands.slash_command(name="pay", description="Pay Dragon Scales to another member.")
+    @commands.slash_command(
+        name="pay",
+        description="Pay Dragon Scales to another member.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     @discord.option(
         "member",
         description="The member to transfer Dragon Scales to",
@@ -167,6 +206,7 @@ class Economy(commands.Cog):
         required=True,
         input_type=int,
         min_value=1,
+        max_value=MAX_TRANSACTION_AMOUNT,
     )
     async def pay(self, ctx: discord.ApplicationContext, member: discord.Member, amount: int) -> None:
         if member.bot:
@@ -177,6 +217,12 @@ class Economy(commands.Cog):
             return
         if amount <= 0:
             await ctx.response.send_message("The transfer amount must be greater than 0.", ephemeral=True)
+            return
+        if amount > MAX_TRANSACTION_AMOUNT:
+            await ctx.response.send_message(
+                f"The transfer amount cannot exceed {MAX_TRANSACTION_AMOUNT:,}.",
+                ephemeral=True,
+            )
             return
 
         guild_id = get_guild_id(ctx)
@@ -195,7 +241,11 @@ class Economy(commands.Cog):
         )
 
     @pycog.subcommand("economy")
-    @commands.slash_command(name="leaderboard", description="View the top 10 richest members in the guild.")
+    @commands.slash_command(
+        name="leaderboard",
+        description="View the top 10 richest members in the guild.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     async def leaderboard(self, ctx: discord.ApplicationContext) -> None:
         guild_id = get_guild_id(ctx)
         leaders = await self.economy_repo.get_leaderboard(guild_id, limit=10)
@@ -215,7 +265,11 @@ class Economy(commands.Cog):
         await ctx.response.send_message(embed=embed, ephemeral=True)
 
     @pycog.subcommand("economy")
-    @commands.slash_command(name="give", description="Give Dragon Scales to a member.")
+    @commands.slash_command(
+        name="give",
+        description="Give Dragon Scales to a member.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     @is_team()
     @discord.option(
         "member",
@@ -229,10 +283,17 @@ class Economy(commands.Cog):
         required=True,
         input_type=int,
         min_value=1,
+        max_value=MAX_TRANSACTION_AMOUNT,
     )
     async def give(self, ctx: discord.ApplicationContext, member: discord.Member, amount: int) -> None:
         if amount <= 0:
             await ctx.response.send_message("The amount must be greater than 0.", ephemeral=True)
+            return
+        if amount > MAX_TRANSACTION_AMOUNT:
+            await ctx.response.send_message(
+                f"The amount cannot exceed {MAX_TRANSACTION_AMOUNT:,}.",
+                ephemeral=True,
+            )
             return
 
         guild_id = get_guild_id(ctx)
@@ -244,7 +305,11 @@ class Economy(commands.Cog):
         )
 
     @pycog.subcommand("economy")
-    @commands.slash_command(name="take", description="Take Dragon Scales from a member.")
+    @commands.slash_command(
+        name="take",
+        description="Take Dragon Scales from a member.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     @is_team()
     @discord.option(
         "member",
@@ -258,10 +323,17 @@ class Economy(commands.Cog):
         required=True,
         input_type=int,
         min_value=1,
+        max_value=MAX_TRANSACTION_AMOUNT,
     )
     async def take(self, ctx: discord.ApplicationContext, member: discord.Member, amount: int) -> None:
         if amount <= 0:
             await ctx.response.send_message("The amount must be greater than 0.", ephemeral=True)
+            return
+        if amount > MAX_TRANSACTION_AMOUNT:
+            await ctx.response.send_message(
+                f"The amount cannot exceed {MAX_TRANSACTION_AMOUNT:,}.",
+                ephemeral=True,
+            )
             return
 
         guild_id = get_guild_id(ctx)
@@ -283,7 +355,11 @@ class Economy(commands.Cog):
         )
 
     @pycog.subcommand("economy")
-    @commands.slash_command(name="set", description="Set a member's Dragon Scales balance.")
+    @commands.slash_command(
+        name="set",
+        description="Set a member's Dragon Scales balance.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     @is_team()
     @discord.option(
         "member",
@@ -297,10 +373,17 @@ class Economy(commands.Cog):
         required=True,
         input_type=int,
         min_value=0,
+        max_value=MAX_TRANSACTION_AMOUNT,
     )
     async def set_balance(self, ctx: discord.ApplicationContext, member: discord.Member, amount: int) -> None:
         if amount < 0:
             await ctx.response.send_message("The amount cannot be negative.", ephemeral=True)
+            return
+        if amount > MAX_TRANSACTION_AMOUNT:
+            await ctx.response.send_message(
+                f"The amount cannot exceed {MAX_TRANSACTION_AMOUNT:,}.",
+                ephemeral=True,
+            )
             return
 
         guild_id = get_guild_id(ctx)

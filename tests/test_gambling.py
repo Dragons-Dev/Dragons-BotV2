@@ -1,4 +1,7 @@
-from datetime import datetime, timedelta, timezone
+import asyncio
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -20,10 +23,11 @@ from extensions.economy.gambling import (
     ResolveButton,
     _build_bet_embed,
     _calculate_slot_multiplier,
+    _format_duration,
     _parse_bet_duration,
     _parse_bet_options,
 )
-from extensions.economy.models import MAX_BET_OPTIONS, BetOption, BetPool, BetWager
+from extensions.economy.models import MAX_BET_OPTIONS, MAX_TRANSACTION_AMOUNT, BetOption, BetPool, BetWager
 from extensions.economy.repository import EconomyRepository, GamblingRepository
 from utils.orm_database import Base, ORMDataBase
 
@@ -65,6 +69,17 @@ class TestBetParsers(unittest.TestCase):
         self.assertIsNone(_parse_bet_duration("30x"))
         self.assertIsNone(_parse_bet_duration("-5m"))
         self.assertIsNone(_parse_bet_duration("0m"))
+
+    def test_parse_bet_duration_caps_at_365_days_without_overflow(self):
+        self.assertEqual(_parse_bet_duration("365d"), timedelta(days=365))
+        self.assertIsNone(_parse_bet_duration("366d"))
+        self.assertIsNone(_parse_bet_duration("999999999999w"))
+
+    def test_format_duration_sub_minute_and_compound(self):
+        self.assertEqual(_format_duration(timedelta(seconds=30)), "30 seconds")
+        self.assertEqual(_format_duration(timedelta(seconds=1)), "1 second")
+        self.assertEqual(_format_duration(timedelta(seconds=90)), "1 minute 30 seconds")
+        self.assertEqual(_format_duration(timedelta(days=1, hours=2)), "1 day 2 hours")
 
     def test_parse_bet_options_normal(self):
         text = "Option A\nOption B\nOption C"
@@ -217,7 +232,7 @@ class TestGamblingRepository(unittest.IsolatedAsyncioTestCase):
         self.assertIn("locked", msg)
 
         # Expired pool
-        past_time = datetime.now(timezone.utc) - timedelta(minutes=5)
+        past_time = datetime.now(UTC) - timedelta(minutes=5)
         pool_exp = await self.repo.create_bet_pool(10, 100, "Bet Exp", options=["A"], locks_at=past_time)
         success_exp, _, msg_exp = await self.repo.add_bet_option(pool_exp.id, 10, 100, "B")
         self.assertFalse(success_exp)
@@ -297,7 +312,7 @@ class TestGamblingRepository(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.repo.place_wager(pool2.id, 1, 10, "A", 100))
 
         # Expired pool
-        past_time = datetime.now(timezone.utc) - timedelta(minutes=10)
+        past_time = datetime.now(UTC) - timedelta(minutes=10)
         pool3 = await self.repo.create_bet_pool(10, 100, "Bet 3", options=["A", "B"], locks_at=past_time)
         self.assertFalse(await self.repo.place_wager(pool3.id, 1, 10, "A", 100))
         updated_pool3 = await self.repo.get_bet_pool(pool3.id, 10)
@@ -317,8 +332,8 @@ class TestGamblingRepository(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(await self.repo.lock_bet_pool(pool.id, 10))
 
     async def test_auto_lock_expired_pools(self):
-        past_time = datetime.now(timezone.utc) - timedelta(minutes=10)
-        future_time = datetime.now(timezone.utc) + timedelta(minutes=30)
+        past_time = datetime.now(UTC) - timedelta(minutes=10)
+        future_time = datetime.now(UTC) + timedelta(minutes=30)
 
         p1 = await self.repo.create_bet_pool(10, 100, "P1", options=["A"], locks_at=past_time)
         p2 = await self.repo.create_bet_pool(10, 100, "P2", options=["A"], locks_at=future_time)
@@ -422,6 +437,126 @@ class TestGamblingRepository(unittest.IsolatedAsyncioTestCase):
         self.assertIn(p2.id, all_ids)
         self.assertNotIn(p3.id, all_ids)
 
+    async def test_concurrent_place_wager_prevents_overdraft(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "concurrent_wager.db"
+            engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"timeout": 15})
+            session_maker: async_sessionmaker[AsyncSession] = async_sessionmaker(engine, expire_on_commit=False)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            try:
+                econ_repo = EconomyRepository(session_maker)
+                gamble_repo = GamblingRepository(session_maker)
+                pool = await gamble_repo.create_bet_pool(10, 100, "Race Pool", options=["A", "B"])
+                await econ_repo.set_balance(user_id=1, guild_id=10, amount=100)
+
+                results = await asyncio.gather(
+                    gamble_repo.place_wager(pool.id, 1, 10, "A", 70),
+                    gamble_repo.place_wager(pool.id, 1, 10, "A", 70),
+                    gamble_repo.place_wager(pool.id, 1, 10, "A", 70),
+                )
+                self.assertEqual(results.count(True), 1)
+                self.assertEqual(await econ_repo.get_balance(1, 10), 30)
+                wagers = await gamble_repo.get_pool_wagers(pool.id, 10)
+                self.assertEqual(len(wagers), 1)
+                self.assertEqual(wagers[0].amount, 70)
+            finally:
+                await engine.dispose()
+
+    async def test_concurrent_resolve_bet_pool_pays_out_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "concurrent_resolve.db"
+            engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"timeout": 15})
+            session_maker: async_sessionmaker[AsyncSession] = async_sessionmaker(engine, expire_on_commit=False)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            try:
+                econ_repo = EconomyRepository(session_maker)
+                gamble_repo = GamblingRepository(session_maker)
+                pool = await gamble_repo.create_bet_pool(10, 100, "Double Resolve", options=["A", "B"])
+                await econ_repo.set_balance(1, 10, 100)
+                await econ_repo.set_balance(2, 10, 100)
+                await gamble_repo.place_wager(pool.id, 1, 10, "A", 100)
+                await gamble_repo.place_wager(pool.id, 2, 10, "B", 100)
+
+                results = await asyncio.gather(
+                    gamble_repo.resolve_bet_pool(pool.id, 10, "A"),
+                    gamble_repo.resolve_bet_pool(pool.id, 10, "A"),
+                    gamble_repo.resolve_bet_pool(pool.id, 10, "A"),
+                )
+                non_none = [r for r in results if r is not None]
+                self.assertEqual(len(non_none), 1)
+                self.assertEqual(non_none[0], {1: 200})
+                self.assertEqual(await econ_repo.get_balance(1, 10), 200)
+            finally:
+                await engine.dispose()
+
+    async def test_concurrent_cancel_and_resolve_executes_once(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "concurrent_cancel_resolve.db"
+            engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"timeout": 15})
+            session_maker: async_sessionmaker[AsyncSession] = async_sessionmaker(engine, expire_on_commit=False)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            try:
+                econ_repo = EconomyRepository(session_maker)
+                gamble_repo = GamblingRepository(session_maker)
+                pool = await gamble_repo.create_bet_pool(10, 100, "Cancel vs Resolve", options=["A", "B"])
+                await econ_repo.set_balance(1, 10, 100)
+                await gamble_repo.place_wager(pool.id, 1, 10, "A", 100)
+
+                cancel_res, resolve_res = await asyncio.gather(
+                    gamble_repo.cancel_bet_pool(pool.id, 10),
+                    gamble_repo.resolve_bet_pool(pool.id, 10, "A"),
+                )
+                self.assertNotEqual(cancel_res, resolve_res is not None)
+                # User 1 gets back exactly 100 either way (never 200)
+                self.assertEqual(await econ_repo.get_balance(1, 10), 100)
+            finally:
+                await engine.dispose()
+
+    async def test_add_option_and_place_wager_zero_balance_does_not_create_option(self):
+        pool = await self.repo.create_bet_pool(10, 100, "No Spam", options=["A"])
+        success, opt, msg = await self.repo.add_option_and_place_wager(pool.id, 999, 10, "Spam Option", 50)
+        self.assertFalse(success)
+        self.assertIsNone(opt)
+        self.assertIn("not have enough", msg)
+        options = await self.repo.get_pool_options(pool.id)
+        self.assertEqual([o.label for o in options], ["A"])
+
+    async def test_add_option_and_place_wager_conflicting_choice_does_not_create_option(self):
+        pool = await self.repo.create_bet_pool(10, 100, "No Conflict", options=["A"])
+        await self.economy_repo.set_balance(1, 10, 500)
+        self.assertTrue(await self.repo.place_wager(pool.id, 1, 10, "A", 100))
+
+        success, opt, msg = await self.repo.add_option_and_place_wager(pool.id, 1, 10, "Option B", 50)
+        self.assertFalse(success)
+        self.assertIsNone(opt)
+        self.assertIn("already wagered", msg)
+        options = await self.repo.get_pool_options(pool.id)
+        self.assertEqual([o.label for o in options], ["A"])
+        self.assertEqual(await self.economy_repo.get_balance(1, 10), 400)
+
+    async def test_add_option_and_place_wager_atomic_success(self):
+        pool = await self.repo.create_bet_pool(10, 100, "Atomic Add", options=["A"])
+        await self.economy_repo.set_balance(1, 10, 200)
+
+        success, opt, _ = await self.repo.add_option_and_place_wager(pool.id, 1, 10, "Dark Horse", 75)
+        self.assertTrue(success)
+        self.assertIsNotNone(opt)
+        self.assertEqual(opt.label, "Dark Horse")  # type: ignore[union-attr]
+        self.assertEqual(await self.economy_repo.get_balance(1, 10), 125)
+        options = await self.repo.get_pool_options(pool.id)
+        self.assertEqual([o.label for o in options], ["A", "Dark Horse"])
+        wagers = await self.repo.get_pool_wagers(pool.id, 10)
+        self.assertEqual(len(wagers), 1)
+        self.assertEqual(wagers[0].choice, "Dark Horse")
+        self.assertEqual(wagers[0].amount, 75)
+
+    def test_bet_pool_locks_at_column_is_timezone_aware(self):
+        col = BetPool.__table__.columns["locks_at"]
+        self.assertTrue(getattr(col.type, "timezone", False))
+
 
 class TestGamblingCogMiniGames(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -476,6 +611,7 @@ class TestGamblingCogMiniGames(unittest.IsolatedAsyncioTestCase):
             await self.cog.coinflip(ctx, choice="heads", amount=100)
 
         self.mock_economy_repo.add_balance.assert_called_once_with(ctx.author.id, ctx.guild.id, 200)
+        self.mock_economy_repo.get_balance.assert_not_called()
         ctx.response.send_message.assert_called_once()
         embed = ctx.response.send_message.call_args[1]["embed"]
         self.assertIn("Winner", embed.title)
@@ -586,10 +722,29 @@ class TestGamblingCogMiniGames(unittest.IsolatedAsyncioTestCase):
             await self.cog.slots(ctx, amount=100)
 
         self.mock_economy_repo.add_balance.assert_called_once_with(ctx.author.id, ctx.guild.id, 1000)
+        self.mock_economy_repo.get_balance.assert_not_called()
         embed = ctx.response.send_message.call_args[1]["embed"]
         self.assertIn("10x", embed.description)
         self.assertIn("<:dragon_scale:777> | <:dragon_scale:777> | <:dragon_scale:777>", embed.description)
         self.assertIn("1,000 <:dragon_scale:777> Dragon Scales", embed.description)
+
+    async def test_minigames_reject_overflow_amount(self):
+        ctx = self._make_ctx()
+        overflow = MAX_TRANSACTION_AMOUNT + 1
+        for coro in [
+            self.cog.coinflip(ctx, choice="heads", amount=overflow),
+            self.cog.dice(ctx, guess=3, amount=overflow),
+            self.cog.slots(ctx, amount=overflow),
+        ]:
+            ctx.response.send_message.reset_mock()
+            await coro
+            ctx.response.send_message.assert_called_once()
+            self.assertIn("cannot exceed", ctx.response.send_message.call_args[0][0])
+            self.assertTrue(ctx.response.send_message.call_args[1]["ephemeral"])
+
+    def test_gambling_commands_are_guild_only(self):
+        for cmd in [self.cog.coinflip, self.cog.dice, self.cog.slots, self.cog.bet, self.cog.bet_list]:
+            self.assertEqual(cmd.contexts, {discord.InteractionContextType.guild})
 
 
 class TestGamblingCogPredictionPools(unittest.IsolatedAsyncioTestCase):
@@ -725,7 +880,7 @@ class TestGamblingCogPredictionPools(unittest.IsolatedAsyncioTestCase):
             allow_custom_options=True,
             is_open=True,
             is_locked=False,
-            locks_at=datetime.now(timezone.utc) + timedelta(hours=2),
+            locks_at=datetime.now(UTC) + timedelta(hours=2),
         )
         self.mock_gambling_repo.create_bet_pool = AsyncMock(return_value=created_pool)
         self.mock_gambling_repo.get_pool_options = AsyncMock(
@@ -813,7 +968,7 @@ class TestGamblingCogPredictionPools(unittest.IsolatedAsyncioTestCase):
         mock_update.assert_called_once_with(1, 10)
 
     async def test_resolve_button_opens_view(self):
-        btn = ResolveButton(self.cog, pool_id=1, creator_id=100, options=[])
+        btn = ResolveButton(self.cog, pool_id=1, creator_id=100)
         inter = self._make_interaction(user_id=100)
         self.mock_gambling_repo.get_pool_options = AsyncMock(return_value=[])
 
@@ -863,19 +1018,107 @@ class TestGamblingCogPredictionPools(unittest.IsolatedAsyncioTestCase):
 
         inter = self._make_interaction(user_id=5, guild_id=10)
         created_opt = BetOption(id=10, pool_id=1, label="Dark Horse", creator_id=5)
-        self.mock_gambling_repo.add_bet_option = AsyncMock(return_value=(True, created_opt, "Option added."))
-        self.mock_gambling_repo.get_pool_wagers = AsyncMock(return_value=[])
-        self.mock_economy_repo.get_balance = AsyncMock(return_value=500)
-        self.mock_gambling_repo.place_wager = AsyncMock(return_value=True)
+        self.mock_gambling_repo.add_option_and_place_wager = AsyncMock(
+            return_value=(True, created_opt, "Option added and wager placed successfully.")
+        )
         mock_update = AsyncMock()
         setattr(self.cog, "_update_bet_message", mock_update)
 
         await modal.callback(inter)
-        self.mock_gambling_repo.add_bet_option.assert_called_once_with(1, 10, 5, "Dark Horse")
-        self.mock_gambling_repo.place_wager.assert_called_once_with(1, 5, 10, "Dark Horse", 200)
+        self.mock_gambling_repo.add_option_and_place_wager.assert_called_once_with(1, 5, 10, "Dark Horse", 200)
         inter.response.send_message.assert_called_once()
         self.assertIn("Successfully added option", inter.response.send_message.call_args[0][0])
+        self.assertTrue(inter.response.send_message.call_args[1]["ephemeral"])
         mock_update.assert_called_once_with(1, 10)
+
+    async def test_add_custom_option_modal_zero_balance_rejected(self):
+        modal = AddCustomOptionModal(self.cog, pool_id=1)
+        modal.label_input = MagicMock(value="Spam Option")
+        modal.amount_input = MagicMock(value="50")
+
+        inter = self._make_interaction(user_id=5, guild_id=10)
+        self.mock_gambling_repo.add_option_and_place_wager = AsyncMock(
+            return_value=(False, None, "You do not have enough Dragon Scales.")
+        )
+        self.mock_economy_repo.get_balance = AsyncMock(return_value=0)
+
+        await modal.callback(inter)
+        inter.response.send_message.assert_called_once()
+        self.assertIn("Current balance: 0", inter.response.send_message.call_args[0][0])
+        self.assertTrue(inter.response.send_message.call_args[1]["ephemeral"])
+
+    async def test_bet_setup_view_double_publish_guard_and_orphan_rollback(self):
+        view = BetSetupView(self.cog, "Rollback Test", ["A", "B"], timedelta(seconds=30))
+        preview = view.build_preview_embed(None)
+        auto_lock_field = next(f for f in preview.fields if f.name == "Auto-Lock")
+        self.assertEqual(auto_lock_field.value, "30 seconds")
+
+        inter = self._make_interaction(user_id=100, guild_id=10)
+        created_pool = BetPool(
+            id=77,
+            guild_id=10,
+            creator_id=100,
+            title="Rollback Test",
+            allow_custom_options=True,
+            is_open=True,
+            is_locked=False,
+        )
+        self.mock_gambling_repo.create_bet_pool = AsyncMock(return_value=created_pool)
+        self.mock_gambling_repo.get_pool_options = AsyncMock(return_value=[])
+        self.mock_gambling_repo.cancel_bet_pool = AsyncMock(return_value=True)
+        inter.channel.send = AsyncMock(side_effect=RuntimeError("Discord 500"))
+
+        await view._on_publish(inter)
+        self.mock_gambling_repo.cancel_bet_pool.assert_called_once_with(77, 10)
+        self.assertTrue(inter.response.send_message.call_args[1]["ephemeral"])
+        self.assertFalse(view._published)
+
+        # Now succeed and test double-click guard
+        sent_msg = MagicMock(id=888, jump_url="https://discord.com/channels/10/555/888")
+        inter.channel.send = AsyncMock(return_value=sent_msg)
+        self.mock_gambling_repo.set_pool_message = AsyncMock(return_value=True)
+        inter.response.send_message.reset_mock()
+
+        await view._on_publish(inter)
+        self.assertTrue(view._published)
+
+        # Second click must be blocked
+        await view._on_publish(inter)
+        inter.response.send_message.assert_called_once()
+        self.assertIn("already been published", inter.response.send_message.call_args[0][0])
+        self.assertTrue(inter.response.send_message.call_args[1]["ephemeral"])
+
+    async def test_build_bet_embed_splits_25_long_options_under_1024_chars(self):
+        pool = BetPool(
+            id=99,
+            guild_id=10,
+            creator_id=100,
+            title="Long Options Test",
+            allow_custom_options=True,
+            is_open=True,
+            is_locked=False,
+        )
+        options = [
+            BetOption(id=i, pool_id=99, label=f"Option {i:02d} " + ("X" * 90), creator_id=100) for i in range(25)
+        ]
+        guild = MagicMock(id=10, emojis=[])
+        embed = _build_bet_embed(pool, options, [], guild, self.mock_client)
+
+        opt_fields = [f for f in embed.fields if f.name and f.name.startswith("Options")]
+        self.assertGreater(len(opt_fields), 1)
+        for field in opt_fields:
+            self.assertLessEqual(len(str(field.value)), 1024)
+        combined = "\n".join(str(f.value) for f in opt_fields)
+        for opt in options:
+            self.assertIn(opt.label, combined)
+
+        # Preview embed also splits long initial options under 1024 chars
+        setup_view = BetSetupView(self.cog, "Long Preview", [o.label for o in options], None)
+        preview = setup_view.build_preview_embed(guild)
+        preview_opt_fields = [f for f in preview.fields if f.name and f.name.startswith("Initial Options")]
+        self.assertGreater(len(preview_opt_fields), 1)
+        for field in preview_opt_fields:
+            self.assertLessEqual(len(str(field.value)), 1024)
 
     async def test_custom_outcome_modal_resolves_pool(self):
         modal = CustomOutcomeModal(self.cog, pool_id=1)
@@ -946,8 +1189,8 @@ class TestGamblingCogPredictionPools(unittest.IsolatedAsyncioTestCase):
         self.assertIn("Showing 10 of 12", embed.footer.text)
 
     async def test_build_bet_embed_naive_utc_locks_at(self):
-        naive_utc = (datetime.now(timezone.utc) + timedelta(hours=1)).replace(tzinfo=None)
-        expected_ts = int(naive_utc.replace(tzinfo=timezone.utc).timestamp())
+        naive_utc = (datetime.now(UTC) + timedelta(hours=1)).replace(tzinfo=None)
+        expected_ts = int(naive_utc.replace(tzinfo=UTC).timestamp())
         pool = BetPool(
             id=7,
             guild_id=10,

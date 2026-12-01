@@ -1,15 +1,102 @@
 from collections.abc import Sequence
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from typing import Any
 
 from sqlalchemy import select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
+from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from utils.orm_database.repository import BaseRepository
 
-from .models import MAX_BET_OPTIONS, BetOption, BetPool, BetWager, EconomyWallet
+from .models import MAX_BET_OPTIONS, MAX_TRANSACTION_AMOUNT, BetOption, BetPool, BetWager, EconomyWallet
 
 __all__ = ["EconomyRepository", "GamblingRepository"]
+
+
+def _get_upsert_insert(session: AsyncSession) -> Any | None:
+    """Return the dialect-specific INSERT constructor supporting on_conflict_do_update."""
+    bind = session.get_bind()
+    dialect_name = bind.dialect.name if bind is not None else ""
+    if dialect_name == "postgresql":
+        return pg_insert
+    if dialect_name == "sqlite":
+        return sqlite_insert
+    return None
+
+
+async def _atomic_deduct_wallet(session: AsyncSession, user_id: int, guild_id: int, amount: int) -> bool:
+    """Atomically deduct balance from a wallet only when balance >= amount."""
+    stmt = (
+        update(EconomyWallet)
+        .where(
+            EconomyWallet.user_id == user_id,
+            EconomyWallet.guild_id == guild_id,
+            EconomyWallet.balance >= amount,
+        )
+        .values(balance=EconomyWallet.balance - amount)
+    )
+    result = await session.execute(stmt)
+    rowcount = getattr(result, "rowcount", 0)
+    return bool(rowcount and rowcount > 0)
+
+
+async def _atomic_credit_wallet(session: AsyncSession, user_id: int, guild_id: int, amount: int) -> int:
+    """Atomically credit a wallet using single-statement SQL UPSERT (or UPDATE + INSERT fallback)."""
+    upsert = _get_upsert_insert(session)
+    if upsert is not None:
+        stmt = (
+            upsert(EconomyWallet)
+            .values(user_id=user_id, guild_id=guild_id, balance=amount)
+            .on_conflict_do_update(
+                index_elements=["user_id", "guild_id"],
+                set_={"balance": EconomyWallet.balance + amount},
+            )
+        )
+        await session.execute(stmt)
+    else:
+        upd = (
+            update(EconomyWallet)
+            .where(EconomyWallet.user_id == user_id, EconomyWallet.guild_id == guild_id)
+            .values(balance=EconomyWallet.balance + amount)
+        )
+        res = await session.execute(upd)
+        if not getattr(res, "rowcount", 0):
+            session.add(EconomyWallet(user_id=user_id, guild_id=guild_id, balance=amount))
+            await session.flush()
+
+    bal_stmt = select(EconomyWallet.balance).where(
+        EconomyWallet.user_id == user_id,
+        EconomyWallet.guild_id == guild_id,
+    )
+    new_balance = (await session.execute(bal_stmt)).scalar_one_or_none()
+    return new_balance if new_balance is not None else 0
+
+
+async def _atomic_set_wallet(session: AsyncSession, user_id: int, guild_id: int, amount: int) -> int:
+    """Atomically set a wallet's balance using single-statement SQL UPSERT (or UPDATE + INSERT fallback)."""
+    upsert = _get_upsert_insert(session)
+    if upsert is not None:
+        stmt = (
+            upsert(EconomyWallet)
+            .values(user_id=user_id, guild_id=guild_id, balance=amount)
+            .on_conflict_do_update(
+                index_elements=["user_id", "guild_id"],
+                set_={"balance": amount},
+            )
+        )
+        await session.execute(stmt)
+    else:
+        upd = (
+            update(EconomyWallet)
+            .where(EconomyWallet.user_id == user_id, EconomyWallet.guild_id == guild_id)
+            .values(balance=amount)
+        )
+        res = await session.execute(upd)
+        if not getattr(res, "rowcount", 0):
+            session.add(EconomyWallet(user_id=user_id, guild_id=guild_id, balance=amount))
+            await session.flush()
+    return amount
 
 
 class EconomyRepository(BaseRepository):
@@ -33,7 +120,7 @@ class EconomyRepository(BaseRepository):
 
     async def add_balance(self, user_id: int, guild_id: int, amount: int) -> int:
         """
-        Add Dragon Scales to a user's wallet in a guild.
+        Atomically add Dragon Scales to a user's wallet in a guild.
 
         :param user_id: The ID of the user.
         :param guild_id: The ID of the guild.
@@ -45,17 +132,7 @@ class EconomyRepository(BaseRepository):
             raise ValueError("Amount cannot be negative")
 
         async with self.session() as session:
-            stmt = select(EconomyWallet).where(
-                EconomyWallet.user_id == user_id,
-                EconomyWallet.guild_id == guild_id,
-            )
-            wallet = (await session.execute(stmt)).scalar_one_or_none()
-            if wallet is None:
-                wallet = EconomyWallet(user_id=user_id, guild_id=guild_id, balance=amount)
-                session.add(wallet)
-            else:
-                wallet.balance += amount
-            return wallet.balance
+            return await _atomic_credit_wallet(session, user_id, guild_id, amount)
 
     async def remove_balance(self, user_id: int, guild_id: int, amount: int) -> bool:
         """
@@ -73,22 +150,11 @@ class EconomyRepository(BaseRepository):
             return False
 
         async with self.session() as session:
-            stmt = (
-                update(EconomyWallet)
-                .where(
-                    EconomyWallet.user_id == user_id,
-                    EconomyWallet.guild_id == guild_id,
-                    EconomyWallet.balance >= amount,
-                )
-                .values(balance=EconomyWallet.balance - amount)
-            )
-            result = await session.execute(stmt)
-            rowcount = getattr(result, "rowcount", 0)
-            return bool(rowcount and rowcount > 0)
+            return await _atomic_deduct_wallet(session, user_id, guild_id, amount)
 
     async def set_balance(self, user_id: int, guild_id: int, amount: int) -> int:
         """
-        Set a user's wallet balance in a guild.
+        Atomically set a user's wallet balance in a guild.
 
         :param user_id: The ID of the user.
         :param guild_id: The ID of the guild.
@@ -100,17 +166,7 @@ class EconomyRepository(BaseRepository):
             raise ValueError("Amount cannot be negative")
 
         async with self.session() as session:
-            stmt = select(EconomyWallet).where(
-                EconomyWallet.user_id == user_id,
-                EconomyWallet.guild_id == guild_id,
-            )
-            wallet = (await session.execute(stmt)).scalar_one_or_none()
-            if wallet is None:
-                wallet = EconomyWallet(user_id=user_id, guild_id=guild_id, balance=amount)
-                session.add(wallet)
-            else:
-                wallet.balance = amount
-            return wallet.balance
+            return await _atomic_set_wallet(session, user_id, guild_id, amount)
 
     async def transfer_balance(self, sender_id: int, receiver_id: int, guild_id: int, amount: int) -> bool:
         """
@@ -119,34 +175,16 @@ class EconomyRepository(BaseRepository):
         :param sender_id: The ID of the sending user.
         :param receiver_id: The ID of the receiving user.
         :param guild_id: The ID of the guild.
-        :param amount: Amount to transfer (must be > 0).
+        :param amount: Amount to transfer (must be > 0 and <= MAX_TRANSACTION_AMOUNT).
         :return: True if transferred successfully, False if invalid or insufficient funds.
         """
-        if amount <= 0 or sender_id == receiver_id:
+        if amount <= 0 or amount > MAX_TRANSACTION_AMOUNT or sender_id == receiver_id:
             return False
 
         async with self.session() as session:
-            stmt_sender = select(EconomyWallet).where(
-                EconomyWallet.user_id == sender_id,
-                EconomyWallet.guild_id == guild_id,
-            )
-            sender_wallet = (await session.execute(stmt_sender)).scalar_one_or_none()
-            if sender_wallet is None or sender_wallet.balance < amount:
+            if not await _atomic_deduct_wallet(session, sender_id, guild_id, amount):
                 return False
-
-            sender_wallet.balance -= amount
-
-            stmt_receiver = select(EconomyWallet).where(
-                EconomyWallet.user_id == receiver_id,
-                EconomyWallet.guild_id == guild_id,
-            )
-            receiver_wallet = (await session.execute(stmt_receiver)).scalar_one_or_none()
-            if receiver_wallet is None:
-                receiver_wallet = EconomyWallet(user_id=receiver_id, guild_id=guild_id, balance=amount)
-                session.add(receiver_wallet)
-            else:
-                receiver_wallet.balance += amount
-
+            await _atomic_credit_wallet(session, receiver_id, guild_id, amount)
             return True
 
     async def get_leaderboard(self, guild_id: int, limit: int = 10) -> Sequence[EconomyWallet]:
@@ -175,33 +213,16 @@ class GamblingRepository(BaseRepository):
     """Repository for prediction bet pools and wagers."""
 
     async def _credit_wallet(self, session: AsyncSession, user_id: int, guild_id: int, amount: int) -> None:
-        """Helper to credit a user's wallet within an active session."""
+        """Atomically credit a user's wallet within an active session."""
         if amount <= 0:
             return
-        stmt = select(EconomyWallet).where(
-            EconomyWallet.user_id == user_id,
-            EconomyWallet.guild_id == guild_id,
-        )
-        wallet = (await session.execute(stmt)).scalar_one_or_none()
-        if wallet is None:
-            wallet = EconomyWallet(user_id=user_id, guild_id=guild_id, balance=amount)
-            session.add(wallet)
-        else:
-            wallet.balance += amount
+        await _atomic_credit_wallet(session, user_id, guild_id, amount)
 
     async def _deduct_wallet_balance(self, session: AsyncSession, user_id: int, guild_id: int, amount: int) -> bool:
-        """Deduct balance from user's wallet if sufficient."""
-        stmt = select(EconomyWallet).where(
-            EconomyWallet.user_id == user_id,
-            EconomyWallet.guild_id == guild_id,
-        )
-        wallet = (await session.execute(stmt)).scalar_one_or_none()
-        if wallet is None or wallet.balance < amount:
-            return False
-        wallet.balance -= amount
-        return True
+        """Atomically deduct balance from user's wallet if sufficient."""
+        return await _atomic_deduct_wallet(session, user_id, guild_id, amount)
 
-    def _apply_wager(
+    async def _apply_wager(
         self,
         session: AsyncSession,
         pool_id: int,
@@ -211,19 +232,40 @@ class GamblingRepository(BaseRepository):
         amount: int,
         existing: BetWager | None,
     ) -> None:
-        """Create a new wager or increment an existing wager."""
+        """Atomically create a new wager or increment an existing wager."""
         if existing is not None:
-            existing.amount += amount
-        else:
-            session.add(
-                BetWager(
+            stmt = update(BetWager).where(BetWager.id == existing.id).values(amount=BetWager.amount + amount)
+            await session.execute(stmt)
+            return
+
+        upsert = _get_upsert_insert(session)
+        if upsert is not None:
+            stmt = (
+                upsert(BetWager)
+                .values(
                     pool_id=pool_id,
                     user_id=user_id,
                     guild_id=guild_id,
                     choice=choice,
                     amount=amount,
                 )
+                .on_conflict_do_update(
+                    index_elements=["pool_id", "user_id"],
+                    set_={"amount": BetWager.amount + amount},
+                )
             )
+            await session.execute(stmt)
+            return
+
+        session.add(
+            BetWager(
+                pool_id=pool_id,
+                user_id=user_id,
+                guild_id=guild_id,
+                choice=choice,
+                amount=amount,
+            )
+        )
 
     async def _refund_wagers(self, session: AsyncSession, guild_id: int, wagers: Sequence[BetWager]) -> None:
         """Refund all wagers to their respective users."""
@@ -251,12 +293,12 @@ class GamblingRepository(BaseRepository):
         """Check if a bet pool's lock deadline has passed."""
         if pool.locks_at is None:
             return False
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         locks_at = pool.locks_at
         if locks_at.tzinfo is None:
-            locks_at = locks_at.replace(tzinfo=timezone.utc)
+            locks_at = locks_at.replace(tzinfo=UTC)
         else:
-            locks_at = locks_at.astimezone(timezone.utc)
+            locks_at = locks_at.astimezone(UTC)
         return now >= locks_at
 
     def _check_pool_accepts_options(self, pool: BetPool | None) -> str | None:
@@ -287,6 +329,11 @@ class GamblingRepository(BaseRepository):
             return False
         return True
 
+    def _find_matching_option(self, existing_opts: Sequence[BetOption], clean_label: str) -> BetOption | None:
+        """Find an existing option matching clean_label case-insensitively."""
+        target = clean_label.casefold()
+        return next((opt for opt in existing_opts if opt.label.casefold() == target), None)
+
     async def create_bet_pool(
         self,
         guild_id: int,
@@ -307,9 +354,7 @@ class GamblingRepository(BaseRepository):
         if not opt_list:
             allow_custom_options = True
         if locks_at is not None:
-            locks_at = (
-                locks_at.replace(tzinfo=timezone.utc) if locks_at.tzinfo is None else locks_at.astimezone(timezone.utc)
-            )
+            locks_at = locks_at.replace(tzinfo=UTC) if locks_at.tzinfo is None else locks_at.astimezone(UTC)
 
         async with self.session() as session:
             pool = BetPool(
@@ -424,9 +469,9 @@ class GamblingRepository(BaseRepository):
             stmt_opts = select(BetOption).where(BetOption.pool_id == pool_id)
             existing_opts = (await session.execute(stmt_opts)).scalars().all()
 
-            for opt in existing_opts:
-                if opt.label.casefold() == clean_label.casefold():
-                    return True, opt, "Option already exists."
+            matching_opt = self._find_matching_option(existing_opts, clean_label)
+            if matching_opt is not None:
+                return True, matching_opt, "Option already exists."
 
             if len(existing_opts) >= MAX_BET_OPTIONS:
                 return False, None, f"Maximum of {MAX_BET_OPTIONS} options reached."
@@ -436,6 +481,81 @@ class GamblingRepository(BaseRepository):
             await session.flush()
             return True, new_opt, "Option added successfully."
 
+    def _validate_option_wager_input(self, label: str, amount: int) -> tuple[str | None, str | None]:
+        """Validate option label and wager amount, returning (clean_label, error_message)."""
+        clean_label = label.strip()
+        if not clean_label or len(clean_label) > 100:
+            return None, "Option label must be between 1 and 100 characters."
+        if amount <= 0 or amount > MAX_TRANSACTION_AMOUNT:
+            return None, f"Wager amount must be between 1 and {MAX_TRANSACTION_AMOUNT:,}."
+        return clean_label, None
+
+    async def _get_or_create_bet_option(
+        self,
+        session: AsyncSession,
+        pool_id: int,
+        user_id: int,
+        clean_label: str,
+        matching_opt: BetOption | None,
+    ) -> BetOption:
+        """Return matching_opt if present, otherwise insert and flush a new BetOption."""
+        if matching_opt is not None:
+            return matching_opt
+        target_opt = BetOption(pool_id=pool_id, label=clean_label, creator_id=user_id)
+        session.add(target_opt)
+        await session.flush()
+        return target_opt
+
+    async def add_option_and_place_wager(
+        self,
+        pool_id: int,
+        user_id: int,
+        guild_id: int,
+        label: str,
+        amount: int,
+    ) -> tuple[bool, BetOption | None, str]:
+        """
+        Atomically validate pool/options/wager/balance, deduct funds, create option if new, and place wager.
+
+        Prevents 0-balance or conflicting-wager users from inserting options into a bet pool.
+        """
+        clean_label, input_err = self._validate_option_wager_input(label, amount)
+        if input_err is not None or clean_label is None:
+            return False, None, input_err or "Invalid input."
+
+        async with self.session() as session:
+            pool = (
+                await session.execute(select(BetPool).where(BetPool.id == pool_id, BetPool.guild_id == guild_id))
+            ).scalar_one_or_none()
+            pool_err = self._check_pool_accepts_options(pool)
+            if pool_err:
+                return False, None, pool_err
+
+            existing_opts = (
+                (await session.execute(select(BetOption).where(BetOption.pool_id == pool_id))).scalars().all()
+            )
+            matching_opt = self._find_matching_option(existing_opts, clean_label)
+            if matching_opt is None and len(existing_opts) >= MAX_BET_OPTIONS:
+                return False, None, f"Maximum of {MAX_BET_OPTIONS} options reached."
+
+            canonical_label = matching_opt.label if matching_opt is not None else clean_label
+            existing = (
+                await session.execute(select(BetWager).where(BetWager.pool_id == pool_id, BetWager.user_id == user_id))
+            ).scalar_one_or_none()
+            if existing is not None and not self._can_user_wager_on_choice(existing, canonical_label):
+                return (
+                    False,
+                    None,
+                    f"You have already wagered on '{existing.choice}'. You cannot bet on multiple options.",
+                )
+
+            if not await self._deduct_wallet_balance(session, user_id, guild_id, amount):
+                return False, None, "You do not have enough Dragon Scales."
+
+            target_opt = await self._get_or_create_bet_option(session, pool_id, user_id, clean_label, matching_opt)
+            await self._apply_wager(session, pool_id, user_id, guild_id, target_opt.label, amount, existing)
+            return True, target_opt, "Option added and wager placed successfully."
+
     async def place_wager(self, pool_id: int, user_id: int, guild_id: int, choice: str, amount: int) -> bool:
         """
         Atomically place a wager on an open, unlocked bet pool.
@@ -443,7 +563,7 @@ class GamblingRepository(BaseRepository):
         Validates amount > 0, option existence, and single-option-per-user constraint.
         """
         clean_choice = choice.strip()
-        if amount <= 0 or not clean_choice:
+        if amount <= 0 or amount > MAX_TRANSACTION_AMOUNT or not clean_choice:
             return False
 
         async with self.session() as session:
@@ -457,7 +577,7 @@ class GamblingRepository(BaseRepository):
 
             stmt_opts = select(BetOption).where(BetOption.pool_id == pool_id)
             existing_opts = (await session.execute(stmt_opts)).scalars().all()
-            matching_opt = next((o for o in existing_opts if o.label.casefold() == clean_choice.casefold()), None)
+            matching_opt = self._find_matching_option(existing_opts, clean_choice)
             if matching_opt is None:
                 return False
 
@@ -473,25 +593,29 @@ class GamblingRepository(BaseRepository):
             if not await self._deduct_wallet_balance(session, user_id, guild_id, amount):
                 return False
 
-            self._apply_wager(session, pool_id, user_id, guild_id, canonical_choice, amount, existing)
+            await self._apply_wager(session, pool_id, user_id, guild_id, canonical_choice, amount, existing)
             return True
 
     async def lock_bet_pool(self, pool_id: int, guild_id: int) -> bool:
-        """Lock an open bet pool against further wagering."""
+        """Atomically lock an open bet pool against further wagering."""
         async with self.session() as session:
-            stmt_pool = select(BetPool).where(
-                BetPool.id == pool_id,
-                BetPool.guild_id == guild_id,
+            stmt = (
+                update(BetPool)
+                .where(
+                    BetPool.id == pool_id,
+                    BetPool.guild_id == guild_id,
+                    BetPool.is_open.is_(True),
+                    BetPool.is_locked.is_(False),
+                )
+                .values(is_locked=True)
             )
-            pool = (await session.execute(stmt_pool)).scalar_one_or_none()
-            if pool is None or not pool.is_open or pool.is_locked:
-                return False
-            pool.is_locked = True
-            return True
+            res = await session.execute(stmt)
+            rowcount = getattr(res, "rowcount", 0)
+            return bool(rowcount and rowcount > 0)
 
     async def auto_lock_expired_pools(self) -> Sequence[BetPool]:
         """Find and lock all open, unlocked pools whose locks_at timestamp has passed."""
-        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        now = datetime.now(UTC)
         async with self.session() as session:
             stmt = select(BetPool).where(
                 BetPool.is_open.is_(True),
@@ -516,17 +640,18 @@ class GamblingRepository(BaseRepository):
             return None
 
         async with self.session() as session:
-            stmt_pool = select(BetPool).where(
-                BetPool.id == pool_id,
-                BetPool.guild_id == guild_id,
+            stmt_close = (
+                update(BetPool)
+                .where(
+                    BetPool.id == pool_id,
+                    BetPool.guild_id == guild_id,
+                    BetPool.is_open.is_(True),
+                )
+                .values(is_open=False, is_locked=True, winning_option=clean_choice)
             )
-            pool = (await session.execute(stmt_pool)).scalar_one_or_none()
-            if pool is None or not pool.is_open:
+            res = await session.execute(stmt_close)
+            if not getattr(res, "rowcount", 0):
                 return None
-
-            pool.is_open = False
-            pool.is_locked = True
-            pool.winning_option = clean_choice
 
             stmt_wagers = select(BetWager).where(
                 BetWager.pool_id == pool_id,
@@ -550,17 +675,18 @@ class GamblingRepository(BaseRepository):
         :return: True if successfully cancelled, False if pool not found or already closed.
         """
         async with self.session() as session:
-            stmt_pool = select(BetPool).where(
-                BetPool.id == pool_id,
-                BetPool.guild_id == guild_id,
+            stmt_cancel = (
+                update(BetPool)
+                .where(
+                    BetPool.id == pool_id,
+                    BetPool.guild_id == guild_id,
+                    BetPool.is_open.is_(True),
+                )
+                .values(is_open=False, is_locked=True, winning_option="CANCELLED")
             )
-            pool = (await session.execute(stmt_pool)).scalar_one_or_none()
-            if pool is None or not pool.is_open:
+            res = await session.execute(stmt_cancel)
+            if not getattr(res, "rowcount", 0):
                 return False
-
-            pool.is_open = False
-            pool.is_locked = True
-            pool.winning_option = "CANCELLED"
 
             stmt_wagers = select(BetWager).where(
                 BetWager.pool_id == pool_id,

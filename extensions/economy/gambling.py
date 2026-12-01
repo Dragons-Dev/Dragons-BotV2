@@ -1,5 +1,5 @@
-from collections.abc import Sequence
-from datetime import datetime, timedelta, timezone
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import UTC, datetime, timedelta
 import inspect
 import random
 import re
@@ -13,7 +13,9 @@ from utils import Bot, CustomLogger
 from utils.enums import SettingsEnum
 
 from .models import (
+    MAX_BET_DURATION_SECONDS,
     MAX_BET_OPTIONS,
+    MAX_TRANSACTION_AMOUNT,
     BetOption,
     BetPool,
     BetWager,
@@ -26,6 +28,8 @@ from .repository import EconomyRepository, GamblingRepository
 __all__ = ["Gambling", "setup"]
 
 SLOT_SYMBOLS = ["🍒", "🍋", "🔔", "💎", "🐉"]
+GUILD_ONLY_CONTEXTS = {discord.InteractionContextType.guild}
+EMBED_FIELD_VALUE_LIMIT = 1024
 
 
 def _calculate_slot_multiplier(symbols: list[str], dragon_symbol: str = "🐉") -> int:
@@ -47,9 +51,27 @@ def _parse_bet_duration(text: str) -> timedelta | None:
         return None
     multipliers = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
     total_seconds = sum(int(amt) * multipliers[unit] for amt, unit in matches)
-    if total_seconds <= 0:
+    if total_seconds <= 0 or total_seconds > MAX_BET_DURATION_SECONDS:
         return None
     return timedelta(seconds=total_seconds)
+
+
+def _format_duration(duration: timedelta) -> str:
+    """Format a timedelta into a human-readable string including sub-minute durations."""
+    total_seconds = max(0, int(duration.total_seconds()))
+    days, rem = divmod(total_seconds, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, seconds = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days} {'day' if days == 1 else 'days'}")
+    if hours:
+        parts.append(f"{hours} {'hour' if hours == 1 else 'hours'}")
+    if minutes:
+        parts.append(f"{minutes} {'minute' if minutes == 1 else 'minutes'}")
+    if seconds or not parts:
+        parts.append(f"{seconds} {'second' if seconds == 1 else 'seconds'}")
+    return " ".join(parts)
 
 
 def _parse_bet_options(text: str) -> list[str]:
@@ -70,14 +92,14 @@ def _parse_bet_options(text: str) -> list[str]:
 
 def _ensure_utc(dt: datetime) -> datetime:
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _is_expired(locks_at: datetime | None) -> bool:
     if locks_at is None:
         return False
-    return datetime.now(timezone.utc) >= _ensure_utc(locks_at)
+    return datetime.now(UTC) >= _ensure_utc(locks_at)
 
 
 def _get_embed_status_and_color(pool: BetPool) -> tuple[str, discord.Color]:
@@ -90,14 +112,14 @@ def _get_embed_status_and_color(pool: BetPool) -> tuple[str, discord.Color]:
     return "🟢 Open for Wagers", discord.Color.gold()
 
 
-def _format_pool_options_text(
+def _format_pool_option_lines(
     options: Sequence[BetOption],
     wagers: Sequence[BetWager],
     guild: discord.Guild | None,
     bot: Bot | None = None,
-) -> str:
+) -> list[str]:
     if not options:
-        return "*No options yet. Use '➕ Add Option & Bet' below to add the first option!*"
+        return ["*No options yet. Use '➕ Add Option & Bet' below to add the first option!*"]
     opt_lines: list[str] = []
     for opt in options:
         opt_wagers = [w for w in wagers if w.choice.casefold() == opt.label.casefold()]
@@ -105,7 +127,42 @@ def _format_pool_options_text(
         bettor_count = len(opt_wagers)
         suffix = "bettors" if bettor_count != 1 else "bettor"
         opt_lines.append(f"• **{opt.label}**: {format_scales(opt_total, guild, bot)} ({bettor_count} {suffix})")
-    return "\n".join(opt_lines)
+    return opt_lines
+
+
+def _split_embed_field_lines(lines: Sequence[str], max_len: int = EMBED_FIELD_VALUE_LIMIT) -> list[str]:
+    """Split lines into chunks each guaranteed to be <= max_len characters."""
+    chunks: list[str] = []
+    current_lines: list[str] = []
+    current_len = 0
+
+    for raw_line in lines:
+        line = raw_line if len(raw_line) <= max_len else f"{raw_line[: max_len - 3]}..."
+        added_len = len(line) if not current_lines else len(line) + 1
+        if current_lines and current_len + added_len > max_len:
+            chunks.append("\n".join(current_lines))
+            current_lines = [line]
+            current_len = len(line)
+        else:
+            current_lines.append(line)
+            current_len += added_len
+
+    if current_lines:
+        chunks.append("\n".join(current_lines))
+    return chunks
+
+
+def _add_chunked_embed_fields(
+    embed: discord.Embed,
+    field_name: str,
+    lines: Sequence[str],
+    max_len: int = EMBED_FIELD_VALUE_LIMIT,
+) -> None:
+    """Add one or more embed fields ensuring no field value exceeds max_len."""
+    chunks = _split_embed_field_lines(lines, max_len=max_len)
+    for idx, chunk in enumerate(chunks):
+        name = field_name if idx == 0 else f"{field_name} (cont.)"
+        embed.add_field(name=name, value=chunk, inline=False)
 
 
 def _add_resolution_field_if_closed(
@@ -144,7 +201,7 @@ def _build_bet_embed(
     status_text, color = _get_embed_status_and_color(pool)
 
     embed = discord.Embed(
-        title=f"🎲 Bet Pool #{pool.id}: {pool.title}",
+        title=f"🎲 Bet Pool #{pool.id}: {pool.title}"[:256],
         color=color,
     )
     embed.add_field(name="Status", value=status_text, inline=True)
@@ -156,8 +213,8 @@ def _build_bet_embed(
         ts = int(_ensure_utc(pool.locks_at).timestamp())
         embed.add_field(name="Locks At", value=f"<t:{ts}:R> (<t:{ts}:f>)", inline=False)
 
-    options_value = _format_pool_options_text(options, wagers, guild, bot)
-    embed.add_field(name="Options", value=options_value, inline=False)
+    option_lines = _format_pool_option_lines(options, wagers, guild, bot)
+    _add_chunked_embed_fields(embed, "Options", option_lines)
     embed.add_field(name="Total Pool", value=format_scales(total_pool, guild, bot), inline=False)
 
     _add_resolution_field_if_closed(embed, pool, wagers, total_pool, guild, bot)
@@ -184,7 +241,9 @@ class BetOptionSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await interaction.response.send_modal(PlaceWagerModal(self.cog, self.pool_id, self.values[0]))
+        if not self.values:
+            return
+        await interaction.response.send_modal(PlaceWagerModal(self.cog, self.pool_id, str(self.values[0])))
 
 
 class AddOptionButton(discord.ui.Button):
@@ -232,11 +291,10 @@ class LockButton(discord.ui.Button):
 
 
 class ResolveButton(discord.ui.Button):
-    def __init__(self, cog: "Gambling", pool_id: int, creator_id: int, options: Sequence[BetOption]):
+    def __init__(self, cog: "Gambling", pool_id: int, creator_id: int):
         self.cog = cog
         self.pool_id = pool_id
         self.creator_id = creator_id
-        self.options = options
         super().__init__(
             label="🏆 Resolve",
             style=discord.ButtonStyle.success,
@@ -303,10 +361,10 @@ class BetPoolView(discord.ui.View):
             if self.pool.allow_custom_options and len(self.options) < MAX_BET_OPTIONS:
                 self.add_item(AddOptionButton(self.cog, self.pool.id))
             self.add_item(LockButton(self.cog, self.pool.id, self.pool.creator_id))
-            self.add_item(ResolveButton(self.cog, self.pool.id, self.pool.creator_id, self.options))
+            self.add_item(ResolveButton(self.cog, self.pool.id, self.pool.creator_id))
             self.add_item(CancelButton(self.cog, self.pool.id, self.pool.creator_id))
         elif self.pool.is_open and self.pool.is_locked:
-            self.add_item(ResolveButton(self.cog, self.pool.id, self.pool.creator_id, self.options))
+            self.add_item(ResolveButton(self.cog, self.pool.id, self.pool.creator_id))
             self.add_item(CancelButton(self.cog, self.pool.id, self.pool.creator_id))
 
 
@@ -335,7 +393,9 @@ class ResolveOptionSelect(discord.ui.Select):
         )
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        await self.cog._handle_resolve(interaction, self.pool_id, self.values[0])
+        if not self.values:
+            return
+        await self.cog._handle_resolve(interaction, self.pool_id, str(self.values[0]))
 
 
 class CustomOutcomeButton(discord.ui.Button):
@@ -365,11 +425,24 @@ class CustomOutcomeModal(discord.ui.Modal):
         self.add_item(self.outcome_input)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        clean = self.outcome_input.value.strip()
+        clean = (self.outcome_input.value or "").strip()
         if not clean:
             await interaction.response.send_message("Outcome cannot be empty.", ephemeral=True)
             return
         await self.cog._handle_resolve(interaction, self.pool_id, clean)
+
+
+def _parse_wager_amount(raw: str | None) -> tuple[int | None, str | None]:
+    """Parse and validate a modal wager amount string."""
+    try:
+        amount = int((raw or "").strip())
+    except ValueError:
+        return None, "Wager amount must be a valid integer."
+    if amount <= 0:
+        return None, "Wager amount must be greater than 0."
+    if amount > MAX_TRANSACTION_AMOUNT:
+        return None, f"Wager amount cannot exceed {MAX_TRANSACTION_AMOUNT:,}."
+    return amount, None
 
 
 class PlaceWagerModal(discord.ui.Modal):
@@ -388,13 +461,12 @@ class PlaceWagerModal(discord.ui.Modal):
         self.add_item(self.amount_input)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        try:
-            amount = int(self.amount_input.value.strip())
-        except ValueError:
-            await interaction.response.send_message("Wager amount must be a valid integer.", ephemeral=True)
+        user = interaction.user
+        if user is None:
             return
-        if amount <= 0:
-            await interaction.response.send_message("Wager amount must be greater than 0.", ephemeral=True)
+        amount, err = _parse_wager_amount(self.amount_input.value)
+        if err is not None or amount is None:
+            await interaction.response.send_message(err or "Invalid wager amount.", ephemeral=True)
             return
 
         guild_id = get_guild_id(interaction)
@@ -408,7 +480,7 @@ class PlaceWagerModal(discord.ui.Modal):
             return
 
         wagers = await self.cog.gambling_repo.get_pool_wagers(self.pool_id, guild_id)
-        user_wager = next((w for w in wagers if w.user_id == interaction.user.id), None)
+        user_wager = next((w for w in wagers if w.user_id == user.id), None)
         if user_wager and user_wager.choice.casefold() != self.option_label.casefold():
             await interaction.response.send_message(
                 f"You have already wagered on '{user_wager.choice}'. You cannot bet on multiple options.",
@@ -416,7 +488,7 @@ class PlaceWagerModal(discord.ui.Modal):
             )
             return
 
-        bal = await self.cog.economy_repo.get_balance(interaction.user.id, guild_id)
+        bal = await self.cog.economy_repo.get_balance(user.id, guild_id)
         if bal < amount:
             await interaction.response.send_message(
                 f"You do not have enough Dragon Scales. "
@@ -425,9 +497,7 @@ class PlaceWagerModal(discord.ui.Modal):
             )
             return
 
-        success = await self.cog.gambling_repo.place_wager(
-            self.pool_id, interaction.user.id, guild_id, self.option_label, amount
-        )
+        success = await self.cog.gambling_repo.place_wager(self.pool_id, user.id, guild_id, self.option_label, amount)
         if not success:
             await interaction.response.send_message("Failed to place wager. Please try again.", ephemeral=True)
             return
@@ -462,53 +532,33 @@ class AddCustomOptionModal(discord.ui.Modal):
         self.add_item(self.amount_input)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        clean_label = self.label_input.value.strip()
+        user = interaction.user
+        if user is None:
+            return
+        clean_label = (self.label_input.value or "").strip()
         if not clean_label or len(clean_label) > 100:
             await interaction.response.send_message(
                 "Option label must be between 1 and 100 characters.", ephemeral=True
             )
             return
 
-        try:
-            amount = int(self.amount_input.value.strip())
-        except ValueError:
-            await interaction.response.send_message("Wager amount must be a valid integer.", ephemeral=True)
-            return
-        if amount <= 0:
-            await interaction.response.send_message("Wager amount must be greater than 0.", ephemeral=True)
+        amount, err = _parse_wager_amount(self.amount_input.value)
+        if err is not None or amount is None:
+            await interaction.response.send_message(err or "Invalid wager amount.", ephemeral=True)
             return
 
         guild_id = get_guild_id(interaction)
-        success_opt, opt, msg = await self.cog.gambling_repo.add_bet_option(
-            self.pool_id, guild_id, interaction.user.id, clean_label
+        success, opt, msg = await self.cog.gambling_repo.add_option_and_place_wager(
+            self.pool_id, user.id, guild_id, clean_label, amount
         )
-        if not success_opt or opt is None:
+        if not success or opt is None:
+            if msg == "You do not have enough Dragon Scales.":
+                bal = await self.cog.economy_repo.get_balance(user.id, guild_id)
+                msg = (
+                    f"You do not have enough Dragon Scales. "
+                    f"Current balance: {format_scales(bal, interaction.guild, self.cog.client)}."
+                )
             await interaction.response.send_message(msg, ephemeral=True)
-            return
-
-        wagers = await self.cog.gambling_repo.get_pool_wagers(self.pool_id, guild_id)
-        user_wager = next((w for w in wagers if w.user_id == interaction.user.id), None)
-        if user_wager and user_wager.choice.casefold() != opt.label.casefold():
-            await interaction.response.send_message(
-                f"You have already wagered on '{user_wager.choice}'. You cannot bet on multiple options.",
-                ephemeral=True,
-            )
-            return
-
-        bal = await self.cog.economy_repo.get_balance(interaction.user.id, guild_id)
-        if bal < amount:
-            await interaction.response.send_message(
-                f"You do not have enough Dragon Scales. "
-                f"Current balance: {format_scales(bal, interaction.guild, self.cog.client)}.",
-                ephemeral=True,
-            )
-            return
-
-        success_wager = await self.cog.gambling_repo.place_wager(
-            self.pool_id, interaction.user.id, guild_id, opt.label, amount
-        )
-        if not success_wager:
-            await interaction.response.send_message("Failed to place wager on option.", ephemeral=True)
             return
 
         await interaction.response.send_message(
@@ -547,7 +597,7 @@ class BetCreateModal(discord.ui.Modal):
         self.add_item(self.duration_input)
 
     async def callback(self, interaction: discord.Interaction) -> None:
-        title = self.title_input.value.strip()
+        title = (self.title_input.value or "").strip()
         if not title:
             await interaction.response.send_message("Bet title cannot be empty.", ephemeral=True)
             return
@@ -564,7 +614,7 @@ class BetCreateModal(discord.ui.Modal):
             duration = _parse_bet_duration(duration_str)
             if duration is None:
                 await interaction.response.send_message(
-                    f"Invalid duration '{duration_str}'. Use formats like 30m, 2h, 1d, 1w.",
+                    f"Invalid duration '{duration_str}'. Use formats like 30m, 2h, 1d, 1w (max 365 days).",
                     ephemeral=True,
                 )
                 return
@@ -572,6 +622,22 @@ class BetCreateModal(discord.ui.Modal):
         view = BetSetupView(self.cog, title, options, duration)
         embed = view.build_preview_embed(interaction.guild)
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+
+
+class _SetupActionButton(discord.ui.Button):
+    def __init__(
+        self,
+        *,
+        label: str,
+        style: discord.ButtonStyle,
+        handler: Callable[[discord.Interaction], Awaitable[None]],
+        disabled: bool = False,
+    ):
+        super().__init__(label=label, style=style, disabled=disabled)
+        self._handler = handler
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await self._handler(interaction)
 
 
 class BetSetupView(discord.ui.View):
@@ -588,45 +654,53 @@ class BetSetupView(discord.ui.View):
         self.options = options
         self.duration = duration
         self.allow_custom = True
+        self._published = False
         self._update_buttons()
 
     def _update_buttons(self) -> None:
         self.clear_items()
         toggle_label = "Custom Options: Allowed ✅" if self.allow_custom else "Custom Options: Locked ❌"
         toggle_style = discord.ButtonStyle.success if self.allow_custom else discord.ButtonStyle.secondary
-        toggle_btn = discord.ui.Button(
-            label=toggle_label,
-            style=toggle_style,
-            disabled=(len(self.options) == 0),
+        self.add_item(
+            _SetupActionButton(
+                label=toggle_label,
+                style=toggle_style,
+                handler=self._on_toggle_custom,
+                disabled=(len(self.options) == 0),
+            )
         )
-        toggle_btn.callback = self._on_toggle_custom
-        self.add_item(toggle_btn)
-
-        publish_btn = discord.ui.Button(label="Publish Bet 🚀", style=discord.ButtonStyle.primary)
-        publish_btn.callback = self._on_publish
-        self.add_item(publish_btn)
-
-        cancel_btn = discord.ui.Button(label="Cancel", style=discord.ButtonStyle.secondary)
-        cancel_btn.callback = self._on_cancel
-        self.add_item(cancel_btn)
+        self.add_item(
+            _SetupActionButton(
+                label="Publish Bet 🚀",
+                style=discord.ButtonStyle.primary,
+                handler=self._on_publish,
+            )
+        )
+        self.add_item(
+            _SetupActionButton(
+                label="Cancel",
+                style=discord.ButtonStyle.secondary,
+                handler=self._on_cancel,
+            )
+        )
 
     def build_preview_embed(self, guild: discord.Guild | None) -> discord.Embed:
         embed = discord.Embed(
-            title=f"Preview: {self.title}",
+            title=f"Preview: {self.title}"[:256],
             description="Review your bet settings before publishing to the channel.",
             color=discord.Color.blue(),
         )
         if self.options:
-            opts_str = "\n".join(f"{i + 1}. {opt}" for i, opt in enumerate(self.options))
+            opt_lines = [f"{i + 1}. {opt}" for i, opt in enumerate(self.options)]
         else:
-            opts_str = "*No initial options. Participants can add options after publishing.*"
-        embed.add_field(name="Initial Options", value=opts_str, inline=False)
+            opt_lines = ["*No initial options. Participants can add options after publishing.*"]
+        _add_chunked_embed_fields(embed, "Initial Options", opt_lines)
         embed.add_field(
             name="Custom Options",
             value="Allowed" if self.allow_custom else "Locked",
             inline=True,
         )
-        duration_desc = f"{int(self.duration.total_seconds() // 60)} minutes" if self.duration else "None (Manual Lock)"
+        duration_desc = _format_duration(self.duration) if self.duration else "None (Manual Lock)"
         embed.add_field(name="Auto-Lock", value=duration_desc, inline=True)
         return embed
 
@@ -643,12 +717,24 @@ class BetSetupView(discord.ui.View):
         await interaction.response.edit_message(embed=embed, view=self)
 
     async def _on_publish(self, interaction: discord.Interaction) -> None:
+        if self._published:
+            await interaction.response.send_message("This bet pool has already been published.", ephemeral=True)
+            return
+        user = interaction.user
+        if user is None:
+            return
+        channel = interaction.channel
+        if channel is None or not hasattr(channel, "send"):
+            await interaction.response.send_message("Could not access channel to send bet.", ephemeral=True)
+            return
+
+        self._published = True
         guild_id = get_guild_id(interaction)
-        locks_at = datetime.now(timezone.utc) + self.duration if self.duration else None
+        locks_at = datetime.now(UTC) + self.duration if self.duration else None
 
         pool = await self.cog.gambling_repo.create_bet_pool(
             guild_id=guild_id,
-            creator_id=interaction.user.id,
+            creator_id=user.id,
             title=self.title,
             options=self.options,
             allow_custom_options=self.allow_custom,
@@ -658,12 +744,18 @@ class BetSetupView(discord.ui.View):
         embed = _build_bet_embed(pool, options, [], interaction.guild, self.cog.client)
         view = _build_bet_pool_view(self.cog, pool, options)
 
-        channel = interaction.channel
-        if channel is None or not hasattr(channel, "send"):
-            await interaction.response.send_message("Could not access channel to send bet.", ephemeral=True)
+        try:
+            msg = await channel.send(embed=embed, view=view)
+        except Exception as e:
+            self._published = False
+            await self.cog.gambling_repo.cancel_bet_pool(pool.id, guild_id)
+            self.cog.logger.warning(f"Failed to publish bet pool #{pool.id} to channel {channel.id}: {e}")
+            await interaction.response.send_message(
+                "Failed to publish bet pool to this channel. The bet was cancelled.",
+                ephemeral=True,
+            )
             return
 
-        msg = await channel.send(embed=embed, view=view)
         await self.cog.gambling_repo.set_pool_message(pool.id, guild_id, channel.id, msg.id)
 
         jump_url = getattr(msg, "jump_url", "")
@@ -738,6 +830,12 @@ class Gambling(commands.Cog):
         if amount <= 0:
             await ctx.response.send_message("The bet amount must be greater than 0.", ephemeral=True)
             return False
+        if amount > MAX_TRANSACTION_AMOUNT:
+            await ctx.response.send_message(
+                f"The bet amount cannot exceed {MAX_TRANSACTION_AMOUNT:,}.",
+                ephemeral=True,
+            )
+            return False
         guild_id = get_guild_id(ctx)
         success = await self.economy_repo.remove_balance(ctx.author.id, guild_id, amount)
         if not success:
@@ -759,6 +857,8 @@ class Gambling(commands.Cog):
             if isinstance(ctx_or_interaction, discord.Interaction)
             else ctx_or_interaction.author
         )
+        if user is None:
+            return False
         if user.id == creator_id:
             return True
         guild_perms = getattr(user, "guild_permissions", None)
@@ -826,9 +926,19 @@ class Gambling(commands.Cog):
             self.logger.debug(f"Could not update bet message for pool #{pool_id}: {e}")
 
     @pycog.subcommand("gamble")
-    @commands.slash_command(name="coinflip", description="Bet Dragon Scales on a coin flip.")
+    @commands.slash_command(
+        name="coinflip",
+        description="Bet Dragon Scales on a coin flip.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     @discord.option("choice", input_type=str, description="Heads or tails", choices=["heads", "tails"])
-    @discord.option("amount", input_type=int, description="The amount of Dragon Scales to bet", min_value=1)
+    @discord.option(
+        "amount",
+        input_type=int,
+        description="The amount of Dragon Scales to bet",
+        min_value=1,
+        max_value=MAX_TRANSACTION_AMOUNT,
+    )
     async def coinflip(
         self,
         ctx: discord.ApplicationContext,
@@ -843,8 +953,7 @@ class Gambling(commands.Cog):
         won = choice.lower() == flip
         if won:
             payout = amount * 2
-            await self.economy_repo.add_balance(ctx.author.id, guild_id, payout)
-            new_bal = await self.economy_repo.get_balance(ctx.author.id, guild_id)
+            new_bal = await self.economy_repo.add_balance(ctx.author.id, guild_id, payout)
             embed = discord.Embed(
                 title="🪙 Coinflip — Winner!",
                 description=(
@@ -868,9 +977,19 @@ class Gambling(commands.Cog):
         await ctx.response.send_message(embed=embed)
 
     @pycog.subcommand("gamble")
-    @commands.slash_command(name="dice", description="Bet Dragon Scales on a 6-sided dice roll.")
+    @commands.slash_command(
+        name="dice",
+        description="Bet Dragon Scales on a 6-sided dice roll.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     @discord.option("guess", input_type=int, description="Your dice guess (1 to 6)", min_value=1, max_value=6)
-    @discord.option("amount", input_type=int, description="The amount of Dragon Scales to bet", min_value=1)
+    @discord.option(
+        "amount",
+        input_type=int,
+        description="The amount of Dragon Scales to bet",
+        min_value=1,
+        max_value=MAX_TRANSACTION_AMOUNT,
+    )
     async def dice(
         self,
         ctx: discord.ApplicationContext,
@@ -889,8 +1008,7 @@ class Gambling(commands.Cog):
         won = guess == roll
         if won:
             payout = amount * 6
-            await self.economy_repo.add_balance(ctx.author.id, guild_id, payout)
-            new_bal = await self.economy_repo.get_balance(ctx.author.id, guild_id)
+            new_bal = await self.economy_repo.add_balance(ctx.author.id, guild_id, payout)
             embed = discord.Embed(
                 title="🎲 Dice Roll — Winner!",
                 description=(
@@ -914,8 +1032,18 @@ class Gambling(commands.Cog):
         await ctx.response.send_message(embed=embed)
 
     @pycog.subcommand("gamble")
-    @commands.slash_command(name="slots", description="Bet Dragon Scales on the slot machine.")
-    @discord.option("amount", input_type=int, description="The amount of Dragon Scales to bet", min_value=1)
+    @commands.slash_command(
+        name="slots",
+        description="Bet Dragon Scales on the slot machine.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
+    @discord.option(
+        "amount",
+        input_type=int,
+        description="The amount of Dragon Scales to bet",
+        min_value=1,
+        max_value=MAX_TRANSACTION_AMOUNT,
+    )
     async def slots(
         self,
         ctx: discord.ApplicationContext,
@@ -927,15 +1055,13 @@ class Gambling(commands.Cog):
         guild_id = get_guild_id(ctx)
         dragon_emoji = get_dragon_scale_emoji(ctx.guild, self.client)
         slot_symbols = [dragon_emoji if s == "🐉" else s for s in SLOT_SYMBOLS]
-        raw_symbols = random.choices(slot_symbols, k=3)
-        symbols = [dragon_emoji if s == "🐉" else s for s in raw_symbols]
+        symbols = random.choices(slot_symbols, k=3)
         multiplier = _calculate_slot_multiplier(symbols, dragon_emoji)
         slot_display = f"[ {' | '.join(symbols)} ]"
 
         if multiplier > 0:
             payout = amount * multiplier
-            await self.economy_repo.add_balance(ctx.author.id, guild_id, payout)
-            new_bal = await self.economy_repo.get_balance(ctx.author.id, guild_id)
+            new_bal = await self.economy_repo.add_balance(ctx.author.id, guild_id, payout)
             embed = discord.Embed(
                 title="🎰 Slots — Winner!",
                 description=(
@@ -961,13 +1087,21 @@ class Gambling(commands.Cog):
         await ctx.response.send_message(embed=embed)
 
     @pycog.subcommand("gamble")
-    @commands.slash_command(name="bet", description="Create a new prediction bet pool.")
+    @commands.slash_command(
+        name="bet",
+        description="Create a new prediction bet pool.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     async def bet(self, ctx: discord.ApplicationContext) -> None:
         modal = BetCreateModal(self)
         await ctx.response.send_modal(modal)
 
     @pycog.subcommand("gamble")
-    @commands.slash_command(name="bet_list", description="List all open prediction bet pools.")
+    @commands.slash_command(
+        name="bet_list",
+        description="List all open prediction bet pools.",
+        contexts=GUILD_ONLY_CONTEXTS,
+    )
     async def bet_list(self, ctx: discord.ApplicationContext) -> None:
         guild_id = get_guild_id(ctx)
         pools = await self.gambling_repo.get_open_bet_pools(guild_id)

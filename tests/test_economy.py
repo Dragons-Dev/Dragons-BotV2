@@ -1,3 +1,4 @@
+import asyncio
 from datetime import datetime
 from pathlib import Path
 import tempfile
@@ -5,10 +6,11 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import discord
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from extensions.economy.economy import Economy
-from extensions.economy.models import format_scales, get_dragon_scale_emoji
+from extensions.economy.models import MAX_TRANSACTION_AMOUNT, format_scales, get_dragon_scale_emoji
 from extensions.economy.repository import EconomyRepository
 from utils.bot import Bot
 from utils.orm_database import Base, ORMDataBase
@@ -273,6 +275,51 @@ class TestEconomyRepository(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(limited[0].user_id, 3)
         self.assertEqual(limited[1].user_id, 1)
 
+    async def test_concurrent_transfer_balance_prevents_double_spend(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "concurrent_transfer.db"
+            engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"timeout": 15})
+            session_maker: async_sessionmaker[AsyncSession] = async_sessionmaker(engine, expire_on_commit=False)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            try:
+                repo = EconomyRepository(session_maker)
+                await repo.set_balance(user_id=1, guild_id=10, amount=100)
+
+                results = await asyncio.gather(
+                    repo.transfer_balance(1, 2, 10, 80),
+                    repo.transfer_balance(1, 3, 10, 80),
+                    repo.transfer_balance(1, 4, 10, 80),
+                )
+                self.assertEqual(results.count(True), 1)
+                self.assertEqual(await repo.get_balance(1, 10), 20)
+                total_received = (
+                    await repo.get_balance(2, 10) + await repo.get_balance(3, 10) + await repo.get_balance(4, 10)
+                )
+                self.assertEqual(total_received, 80)
+            finally:
+                await engine.dispose()
+
+    async def test_concurrent_add_balance_no_lost_updates(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "concurrent_add.db"
+            engine = create_async_engine(f"sqlite+aiosqlite:///{db_path}", connect_args={"timeout": 15})
+            session_maker: async_sessionmaker[AsyncSession] = async_sessionmaker(engine, expire_on_commit=False)
+            async with engine.begin() as conn:
+                await conn.run_sync(Base.metadata.create_all)
+            try:
+                repo = EconomyRepository(session_maker)
+                await asyncio.gather(*(repo.add_balance(user_id=42, guild_id=10, amount=10) for _ in range(10)))
+                self.assertEqual(await repo.get_balance(42, 10), 100)
+            finally:
+                await engine.dispose()
+
+    async def test_transfer_balance_exceeds_max_transaction_amount(self):
+        await self.repo.set_balance(user_id=1, guild_id=10, amount=MAX_TRANSACTION_AMOUNT + 10)
+        self.assertFalse(await self.repo.transfer_balance(1, 2, 10, MAX_TRANSACTION_AMOUNT + 1))
+        self.assertEqual(await self.repo.get_balance(1, 10), MAX_TRANSACTION_AMOUNT + 10)
+        self.assertEqual(await self.repo.get_balance(2, 10), 0)
+
 
 class TestEconomyCogMessageEarning(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
@@ -365,6 +412,29 @@ class TestEconomyCogMessageEarning(unittest.IsolatedAsyncioTestCase):
         with patch("random.randint", return_value=0):
             await self.cog.on_message(msg)
             self.mock_repo.add_balance.assert_not_called()
+
+    async def test_on_message_stores_hashed_content_and_prunes_cache(self):
+        msg = MagicMock()
+        msg.author.bot = False
+        msg.author.id = 1
+        msg.guild = MagicMock(id=10)
+        msg.content = "Super secret plaintext message"
+
+        with patch("random.randint", return_value=0), patch("time.monotonic", return_value=5000.0):
+            await self.cog.on_message(msg)
+
+        stored = self.cog._last_message_content[(10, 1)]
+        self.assertIsInstance(stored, bytes)
+        self.assertEqual(len(stored), 16)
+        self.assertNotIn(b"secret", stored)
+
+        # Seed expired entry and verify pruning removes it
+        self.cog._last_message_time[(10, 999)] = 100.0
+        self.cog._last_message_content[(10, 999)] = b"0" * 16
+        self.cog._prune_message_cache(now=5000.0)
+        self.assertNotIn((10, 999), self.cog._last_message_time)
+        self.assertNotIn((10, 999), self.cog._last_message_content)
+        self.assertIn((10, 1), self.cog._last_message_time)
 
 
 class TestEconomyCogVoiceTime(unittest.IsolatedAsyncioTestCase):
@@ -506,6 +576,26 @@ class TestEconomyCogVoiceTime(unittest.IsolatedAsyncioTestCase):
 
         self.assertIn((100, 1), self.cog._voice_cache)
         self.assertEqual(self.cog._voice_cache[(100, 1)], 1000.0)
+
+    async def test_concurrent_credit_voice_time_does_not_double_credit(self):
+        self.cog._voice_cache[(100, 1)] = 1000.0
+        gate = asyncio.Event()
+
+        async def slow_add_balance(user_id: int, guild_id: int, scales: int) -> int:
+            await gate.wait()
+            return scales
+
+        self.mock_repo.add_balance = AsyncMock(side_effect=slow_add_balance)
+
+        task1 = asyncio.create_task(self.cog._credit_voice_time(1, 100, 4600.0))
+        await asyncio.sleep(0)
+        task2 = asyncio.create_task(self.cog._credit_voice_time(1, 100, 4600.0))
+        gate.set()
+
+        res1, res2 = await asyncio.gather(task1, task2)
+        self.assertEqual(sorted([res1, res2]), [0, 5])
+        self.mock_repo.add_balance.assert_called_once_with(1, 100, 5)
+        self.assertNotIn((100, 1), self.cog._voice_cache)
 
 
 class TestEconomyCogSlashCommands(unittest.IsolatedAsyncioTestCase):
@@ -709,3 +799,34 @@ class TestEconomyCogSlashCommands(unittest.IsolatedAsyncioTestCase):
         self.mock_repo.set_balance.assert_called_once_with(2, 100, 400)
         self.assertIn("Set balance of <@2> to 400 🐉 Dragon Scales.", ctx.response.send_message.call_args[0][0])
         self.assertTrue(ctx.response.send_message.call_args[1]["ephemeral"])
+
+    async def test_commands_reject_overflow_amounts(self):
+        ctx = MagicMock()
+        ctx.author = MagicMock(id=1)
+        ctx.guild = MagicMock(id=100, emojis=[])
+        ctx.response.send_message = AsyncMock()
+        target = MagicMock(bot=False, id=2, mention="<@2>")
+        overflow = MAX_TRANSACTION_AMOUNT + 1
+
+        for coro in [
+            self.cog.pay(ctx, member=target, amount=overflow),
+            self.cog.give(ctx, member=target, amount=overflow),
+            self.cog.take(ctx, member=target, amount=overflow),
+            self.cog.set_balance(ctx, member=target, amount=overflow),
+        ]:
+            ctx.response.send_message.reset_mock()
+            await coro
+            ctx.response.send_message.assert_called_once()
+            self.assertIn("cannot exceed", ctx.response.send_message.call_args[0][0])
+            self.assertTrue(ctx.response.send_message.call_args[1]["ephemeral"])
+
+    def test_economy_commands_are_guild_only(self):
+        for cmd in [
+            self.cog.balance,
+            self.cog.pay,
+            self.cog.leaderboard,
+            self.cog.give,
+            self.cog.take,
+            self.cog.set_balance,
+        ]:
+            self.assertEqual(cmd.contexts, {discord.InteractionContextType.guild})

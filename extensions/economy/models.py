@@ -8,7 +8,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from utils.orm_database.models import Base
 
 __all__ = [
+    "MAX_BET_DURATION_SECONDS",
     "MAX_BET_OPTIONS",
+    "MAX_TRANSACTION_AMOUNT",
     "BetOption",
     "BetPool",
     "BetWager",
@@ -19,6 +21,8 @@ __all__ = [
 ]
 
 MAX_BET_OPTIONS: int = 25
+MAX_TRANSACTION_AMOUNT: int = 1_000_000_000_000
+MAX_BET_DURATION_SECONDS: int = 365 * 86400
 
 
 def get_guild_id(ctx: discord.ApplicationContext | discord.Interaction) -> int:
@@ -109,7 +113,7 @@ class BetPool(Base):
     allow_custom_options: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_open: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     is_locked: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
-    locks_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    locks_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     winning_option: Mapped[str | None] = mapped_column(String(100), nullable=True)
 
     def __repr__(self) -> str:
