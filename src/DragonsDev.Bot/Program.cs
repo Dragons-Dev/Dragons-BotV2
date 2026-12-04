@@ -15,6 +15,7 @@ builder.Services.AddInfrastructure(builder.Configuration);
 
 builder.Services.AddSingleton<ApplicationEmojiCache>();
 builder.Services.AddSingleton<IApplicationEmojiProvider>(sp => sp.GetRequiredService<ApplicationEmojiCache>());
+builder.Services.AddSingleton<SlashCommandErrorHandler>();
 
 builder.Services.AddSingleton<DiscordBotHostedService>();
 builder.Services.AddSingleton<IBotStatusProvider>(sp => sp.GetRequiredService<DiscordBotHostedService>());
@@ -32,6 +33,7 @@ if (dbOptions.AutoEnsureCreated)
 
 app.MapHealthEndpoints();
 app.MapStatsEndpoints();
+app.MapGuildSettingsEndpoints();
 
 await app.RunAsync();
 

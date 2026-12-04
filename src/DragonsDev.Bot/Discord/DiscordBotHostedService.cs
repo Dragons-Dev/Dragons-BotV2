@@ -15,10 +15,11 @@ public sealed class DiscordBotHostedService(
     IServiceProvider serviceProvider,
     ILoggerFactory loggerFactory,
     ApplicationEmojiCache emojiCache,
+    SlashCommandErrorHandler errorHandler,
     ILogger<DiscordBotHostedService> logger) : IHostedService, IBotStatusProvider, IAsyncDisposable
 {
     private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
-    private readonly string _version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "4.0.0";
+    private readonly string _version = ResolveVersion();
     private DiscordClient? _client;
     private volatile bool _isConnected;
 
@@ -66,6 +67,8 @@ public sealed class DiscordBotHostedService(
             ServiceProvider = serviceProvider,
         });
 
+        appCommands.SlashCommandErrored += errorHandler.HandleAsync;
+
         Assembly commandAssembly = Assembly.GetExecutingAssembly();
         if (discordOptions.DebugGuildId is > 0)
         {
@@ -101,11 +104,50 @@ public sealed class DiscordBotHostedService(
         }
     }
 
-    public ValueTask DisposeAsync()
+    public async ValueTask DisposeAsync()
     {
-        _client?.Dispose();
+        DiscordClient? client = _client;
         _client = null;
-        return ValueTask.CompletedTask;
+        _isConnected = false;
+
+        if (client is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await client.DisconnectAsync();
+        }
+        catch (Exception ex)
+        {
+            logger.LogDebug(ex, "Ignoring disconnect error during DiscordClient disposal.");
+        }
+
+        try
+        {
+            client.Dispose();
+        }
+        catch (InvalidOperationException ex)
+        {
+            logger.LogDebug(ex, "Ignoring incomplete-task disposal warning from DisCatSharp.");
+        }
+    }
+
+    private static string ResolveVersion()
+    {
+        Assembly assembly = Assembly.GetExecutingAssembly();
+        string? infoVersion = assembly
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+
+        if (!string.IsNullOrWhiteSpace(infoVersion))
+        {
+            int plusIndex = infoVersion.IndexOf('+');
+            return plusIndex > 0 ? infoVersion[..plusIndex] : infoVersion;
+        }
+
+        return assembly.GetName().Version?.ToString(3) ?? "4.0.0";
     }
 
     private async Task OnReadyAsync(DiscordClient sender, ReadyEventArgs args)

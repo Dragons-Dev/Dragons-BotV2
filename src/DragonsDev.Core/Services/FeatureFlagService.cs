@@ -39,6 +39,9 @@ public sealed class FeatureFlagService(IFeatureFlagRepository repository, IMemor
         return resolved;
     }
 
+    public Task<IReadOnlyList<FeatureFlag>> GetAllAsync(CancellationToken cancellationToken = default)
+        => repository.GetAllAsync(cancellationToken);
+
     public async Task<FeatureFlag> SetFlagAsync(
         string featureKey,
         bool isEnabled,

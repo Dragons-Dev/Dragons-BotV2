@@ -46,6 +46,62 @@ public sealed class WebEndpointsTests : IClassFixture<WebEndpointsTests.TestWebA
         Assert.Equal(42, payload.GetProperty("gatewayPingMs").GetInt32());
     }
 
+    [Fact]
+    public async Task GuildSettingsEndpoints_SupportCrudAndValidateKeys()
+    {
+        const long guildId = 777111222333;
+
+        HttpResponseMessage badKeyResponse = await _client.PutAsJsonAsync(
+            $"/api/guilds/{guildId}/settings/NotARealKey",
+            new { value = "abc" });
+        Assert.Equal(HttpStatusCode.BadRequest, badKeyResponse.StatusCode);
+
+        HttpResponseMessage putResponse = await _client.PutAsJsonAsync(
+            $"/api/guilds/{guildId}/settings/CurrencyName",
+            new { value = "Dragon Scales" });
+        Assert.Equal(HttpStatusCode.OK, putResponse.StatusCode);
+
+        JsonElement listPayload = await _client.GetFromJsonAsync<JsonElement>($"/api/guilds/{guildId}/settings");
+        Assert.Equal(1, listPayload.GetArrayLength());
+        Assert.Equal("CurrencyName", listPayload[0].GetProperty("key").GetString());
+        Assert.Equal("Dragon Scales", listPayload[0].GetProperty("value").GetString());
+
+        HttpResponseMessage deleteResponse = await _client.DeleteAsync(
+            $"/api/guilds/{guildId}/settings/CurrencyName");
+        Assert.Equal(HttpStatusCode.NoContent, deleteResponse.StatusCode);
+
+        HttpResponseMessage deleteAgainResponse = await _client.DeleteAsync(
+            $"/api/guilds/{guildId}/settings/CurrencyName");
+        Assert.Equal(HttpStatusCode.NotFound, deleteAgainResponse.StatusCode);
+    }
+
+    [Fact]
+    public async Task GuildFeatureFlagEndpoints_SupportOverrideAndReset()
+    {
+        const long guildId = 888111222333;
+
+        JsonElement initial = await _client.GetFromJsonAsync<JsonElement>(
+            $"/api/guilds/{guildId}/features/economy");
+        Assert.True(initial.GetProperty("isEnabled").GetBoolean());
+
+        HttpResponseMessage putResponse = await _client.PutAsJsonAsync(
+            $"/api/guilds/{guildId}/features/economy",
+            new { isEnabled = false });
+        Assert.Equal(HttpStatusCode.OK, putResponse.StatusCode);
+
+        JsonElement overridden = await _client.GetFromJsonAsync<JsonElement>(
+            $"/api/guilds/{guildId}/features/economy");
+        Assert.False(overridden.GetProperty("isEnabled").GetBoolean());
+
+        HttpResponseMessage deleteResponse = await _client.DeleteAsync(
+            $"/api/guilds/{guildId}/features/economy");
+        Assert.Equal(HttpStatusCode.NoContent, deleteResponse.StatusCode);
+
+        JsonElement afterReset = await _client.GetFromJsonAsync<JsonElement>(
+            $"/api/guilds/{guildId}/features/economy");
+        Assert.True(afterReset.GetProperty("isEnabled").GetBoolean());
+    }
+
     public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
     {
         private readonly string _tempDbPath = Path.Combine(
