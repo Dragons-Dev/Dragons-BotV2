@@ -34,6 +34,7 @@ Root namespace: **`DragonsDev`** (avoid naming any class identical to a namespac
 ## 3. Custom Application Emojis & DisCatSharp MCP
 
 - Register and cache global Application Emojis via `IApplicationEmojiProvider` (`assets/dragon_scale.png` $\rightarrow$ `dragon_scale`), always with a Unicode fallback (`🐉`).
+- **`dragon_scale` is strictly a currency symbol**: Only use it in economy/currency contexts (balances, transfers, gambling, shop/rewards) — never in generic commands such as `/ping` or `/botstats`.
 - **Always verify DisCatSharp APIs** using the installed `DisCatSharp` MCP server (`search`, `find_symbol`, `fetch`, `get_source`) rather than guessing DSharpPlus-era signatures.
 
 ---

@@ -4,7 +4,9 @@ using DisCatSharp.ApplicationCommands.Attributes;
 using DisCatSharp.ApplicationCommands.Context;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
+using DragonsDev.Bot.Discord.Autocomplete;
 using DragonsDev.Core.Entities;
+using DragonsDev.Core.Metadata;
 using DragonsDev.Core.Services;
 
 namespace DragonsDev.Bot.Discord.Commands;
@@ -43,7 +45,8 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
         {
             string scope = flag.GuildId.HasValue ? "Server" : "Global";
             string state = flag.IsEnabled ? "✅ Enabled" : "❌ Disabled";
-            sb.AppendLine($"• `{flag.FeatureKey}` ({scope}): {state}");
+            string displayName = FeatureMetadata.GetDisplayName(flag.FeatureKey);
+            sb.AppendLine($"• **{displayName}** (`{flag.FeatureKey}`, {scope}): {state}");
         }
 
         DiscordEmbed embed = new DiscordEmbedBuilder()
@@ -61,7 +64,8 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
     [SlashCommand("status", "Checks the effective status of a feature on this server.")]
     public async Task StatusAsync(
         InteractionContext ctx,
-        [Option("feature", "Feature key (e.g. economy, modmail).")] string feature)
+        [Autocomplete(typeof(FeatureKeyAutocompleteProvider))]
+        [Option("feature", "Feature to inspect.", autocomplete: true)] string feature)
     {
         if (ctx.Guild is null)
         {
@@ -69,15 +73,18 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
             return;
         }
 
-        bool enabled = await featureFlagService.IsEnabledAsync(feature, ctx.Guild.Id);
+        string normalized = feature.Trim().ToLowerInvariant();
+        string displayName = FeatureMetadata.GetDisplayName(normalized);
+        bool enabled = await featureFlagService.IsEnabledAsync(normalized, ctx.Guild.Id);
         string state = enabled ? "✅ enabled" : "❌ disabled";
-        await RespondEphemeralAsync(ctx, $"Feature `{feature.Trim().ToLowerInvariant()}` is currently **{state}** on this server.");
+        await RespondEphemeralAsync(ctx, $"Feature **{displayName}** (`{normalized}`) is currently **{state}** on this server.");
     }
 
     [SlashCommand("set", "Enables or disables a feature override for this server.")]
     public async Task SetAsync(
         InteractionContext ctx,
-        [Option("feature", "Feature key (e.g. economy, modmail).")] string feature,
+        [Autocomplete(typeof(FeatureKeyAutocompleteProvider))]
+        [Option("feature", "Feature to toggle.", autocomplete: true)] string feature,
         [Option("enabled", "Whether the feature should be enabled.")] bool enabled)
     {
         if (ctx.Guild is null)
@@ -87,14 +94,16 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
         }
 
         FeatureFlag saved = await featureFlagService.SetFlagAsync(feature, enabled, ctx.Guild.Id);
+        string displayName = FeatureMetadata.GetDisplayName(saved.FeatureKey);
         string state = saved.IsEnabled ? "✅ enabled" : "❌ disabled";
-        await RespondEphemeralAsync(ctx, $"Server override for `{saved.FeatureKey}` is now **{state}**.");
+        await RespondEphemeralAsync(ctx, $"Server override for **{displayName}** (`{saved.FeatureKey}`) is now **{state}**.");
     }
 
     [SlashCommand("reset", "Clears this server's override so the global default applies.")]
     public async Task ResetAsync(
         InteractionContext ctx,
-        [Option("feature", "Feature key to reset.")] string feature)
+        [Autocomplete(typeof(FeatureKeyAutocompleteProvider))]
+        [Option("feature", "Feature to reset.", autocomplete: true)] string feature)
     {
         if (ctx.Guild is null)
         {
@@ -102,10 +111,12 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
             return;
         }
 
-        bool cleared = await featureFlagService.ClearOverrideAsync(feature, ctx.Guild.Id);
+        string normalized = feature.Trim().ToLowerInvariant();
+        string displayName = FeatureMetadata.GetDisplayName(normalized);
+        bool cleared = await featureFlagService.ClearOverrideAsync(normalized, ctx.Guild.Id);
         string message = cleared
-            ? $"✅ Cleared server override for `{feature.Trim().ToLowerInvariant()}`."
-            : $"No server override was set for `{feature.Trim().ToLowerInvariant()}`.";
+            ? $"✅ Cleared server override for **{displayName}** (`{normalized}`)."
+            : $"No server override was set for **{displayName}** (`{normalized}`).";
 
         await RespondEphemeralAsync(ctx, message);
     }

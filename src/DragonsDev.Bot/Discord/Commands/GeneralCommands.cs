@@ -9,18 +9,15 @@ using DragonsDev.Core.Abstractions;
 
 namespace DragonsDev.Bot.Discord.Commands;
 
-public sealed class GeneralCommands(
-    IBotStatusProvider statusProvider,
-    IApplicationEmojiProvider emojiProvider) : ApplicationCommandsModule
+public sealed class GeneralCommands(IBotStatusProvider statusProvider) : ApplicationCommandsModule
 {
     [SlashCommand("ping", "Checks the bot's gateway latency and uptime.")]
     public async Task PingAsync(InteractionContext ctx)
     {
         BotStatusSnapshot status = statusProvider.GetSnapshot();
-        string emoji = emojiProvider.GetEmojiOrFallback("dragon_scale", "🐉");
 
         DiscordInteractionResponseBuilder response = new DiscordInteractionResponseBuilder()
-            .WithContent($"{emoji} Pong! Gateway latency: **{status.GatewayPingMs} ms** | Uptime: **{FormatUptime(status.Uptime)}**")
+            .WithContent($"🏓 Pong! Gateway latency: **{status.GatewayPingMs} ms** | Uptime: **{FormatUptime(status.Uptime)}**")
             .AsEphemeral();
 
         await ctx.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, response);
@@ -30,11 +27,10 @@ public sealed class GeneralCommands(
     public async Task BotStatsAsync(InteractionContext ctx)
     {
         BotStatusSnapshot status = statusProvider.GetSnapshot();
-        string emoji = emojiProvider.GetEmojiOrFallback("dragon_scale", "🐉");
         double memoryMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0);
 
         DiscordEmbed embed = new DiscordEmbedBuilder()
-            .WithTitle($"{emoji} Dragons-Bot v{status.Version}")
+            .WithTitle($"📊 Dragons-Bot v{status.Version}")
             .WithColor(DiscordColor.Blurple)
             .AddField(new DiscordEmbedField("Runtime", RuntimeInformation.FrameworkDescription, inline: true))
             .AddField(new DiscordEmbedField("Latency", $"{status.GatewayPingMs} ms", inline: true))

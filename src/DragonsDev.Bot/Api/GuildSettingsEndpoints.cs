@@ -1,5 +1,6 @@
 using DragonsDev.Core.Entities;
 using DragonsDev.Core.Enums;
+using DragonsDev.Core.Metadata;
 using DragonsDev.Core.Services;
 
 namespace DragonsDev.Bot.Api;
@@ -31,6 +32,7 @@ public static class GuildSettingsEndpoints
             return Results.Ok(settings.Select(s => new
             {
                 key = s.Key.ToString(),
+                displayName = SettingMetadata.GetDisplayName(s.Key),
                 value = s.Value,
                 updatedAt = s.UpdatedAt,
             }));
