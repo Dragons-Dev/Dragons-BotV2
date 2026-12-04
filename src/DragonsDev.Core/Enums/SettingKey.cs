@@ -2,10 +2,14 @@ namespace DragonsDev.Core.Enums;
 
 public enum SettingKey
 {
-    LogChannelId = 1,
-    ModmailCategoryId = 2,
-    TagesschauChannelId = 3,
-    JoinToCreateChannelId = 4,
-    WelcomeChannelId = 5,
-    CurrencyName = 6,
+    TeamRole = 1,
+    VerifiedRole = 2,
+    ModLogChannel = 3,
+    AuditLogChannel = 4,
+    ModmailChannel = 5,
+    VerificationChannel = 6,
+    Join2CreateChannel = 7,
+    TagesschauChannel = 8,
+    FeedbackChannel = 9,
+    CurrencyName = 10,
 }

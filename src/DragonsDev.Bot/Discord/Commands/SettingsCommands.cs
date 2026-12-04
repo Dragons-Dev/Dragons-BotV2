@@ -1,4 +1,3 @@
-using System.Text;
 using DisCatSharp.ApplicationCommands;
 using DisCatSharp.ApplicationCommands.Attributes;
 using DisCatSharp.ApplicationCommands.Context;
@@ -29,29 +28,28 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
         }
 
         IReadOnlyList<GuildSetting> settings = await settingsService.GetGuildSettingsAsync(ctx.Guild.Id);
+        DiscordEmbedBuilder embed = new DiscordEmbedBuilder()
+            .WithTitle($"Guild Settings — {ctx.Guild.Name}")
+            .WithColor(DiscordColor.Orange)
+            .WithTimestamp(DateTimeOffset.UtcNow);
+
         if (settings.Count == 0)
         {
-            await RespondEphemeralAsync(ctx, "No settings are configured for this server yet.");
-            return;
+            embed.WithDescription("No settings are configured for this server yet. Use `/settings set` to add one!");
         }
-
-        StringBuilder sb = new();
-        foreach (GuildSetting setting in settings)
+        else
         {
-            string label = SettingMetadata.GetDisplayName(setting.Key);
-            sb.AppendLine($"• **{label}**: `{setting.Value}`");
+            foreach (GuildSetting setting in settings)
+            {
+                string label = SettingMetadata.GetDisplayName(setting.Key);
+                string formatted = SettingMetadata.FormatDiscordValue(setting.Key, setting.Value);
+                embed.AddField(new DiscordEmbedField(label, formatted, inline: true));
+            }
         }
-
-        DiscordEmbed embed = new DiscordEmbedBuilder()
-            .WithTitle($"Server Settings — {ctx.Guild.Name}")
-            .WithDescription(sb.ToString())
-            .WithColor(DiscordColor.Blurple)
-            .WithTimestamp(DateTimeOffset.UtcNow)
-            .Build();
 
         await ctx.CreateResponseAsync(
             InteractionResponseType.ChannelMessageWithSource,
-            new DiscordInteractionResponseBuilder().AddEmbed(embed).AsEphemeral());
+            new DiscordInteractionResponseBuilder().AddEmbed(embed.Build()).AsEphemeral());
     }
 
     [SlashCommand("get", "Gets the current value of a server setting.")]
@@ -76,17 +74,18 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
         string? value = await settingsService.GetValueAsync(ctx.Guild.Id, settingKey);
         string message = value is null
             ? $"Setting **{label}** is not set for this server."
-            : $"Setting **{label}** is currently set to `{value}`.";
+            : $"Setting **{label}** is currently set to {SettingMetadata.FormatDiscordValue(settingKey, value)}.";
 
         await RespondEphemeralAsync(ctx, message);
     }
 
-    [SlashCommand("set", "Sets or updates a server setting.")]
+    [SlashCommand("set", "Sets or removes a server setting.")]
     public async Task SetAsync(
         InteractionContext ctx,
         [Autocomplete(typeof(SettingKeyAutocompleteProvider))]
         [Option("key", "The setting to update.", autocomplete: true)] string key,
-        [Option("value", "The new value to store.")] string value)
+        [Autocomplete(typeof(SettingValueAutocompleteProvider))]
+        [Option("value", "Select a role, channel, text value, or remove.", autocomplete: true)] string value)
     {
         if (ctx.Guild is null)
         {
@@ -100,16 +99,33 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
             return;
         }
 
+        SettingDefinition definition = SettingMetadata.Get(settingKey);
         string trimmed = value.Trim();
-        if (string.IsNullOrEmpty(trimmed))
+
+        if (trimmed.Equals(SettingValueAutocompleteProvider.RemoveSentinel, StringComparison.OrdinalIgnoreCase)
+            || trimmed.Equals(SettingValueAutocompleteProvider.RemoveLabel, StringComparison.OrdinalIgnoreCase))
         {
-            await RespondEphemeralAsync(ctx, "The setting value cannot be empty.");
+            bool removed = await settingsService.RemoveAsync(ctx.Guild.Id, settingKey);
+            string desc = removed
+                ? $"Removed **{definition.DisplayName}**!"
+                : $"**{definition.DisplayName}** was not configured.";
+
+            await RespondEmbedAsync(ctx, "Success", desc, DiscordColor.Green);
             return;
         }
 
-        string label = SettingMetadata.GetDisplayName(settingKey);
-        await settingsService.SetValueAsync(ctx.Guild.Id, settingKey, trimmed);
-        await RespondEphemeralAsync(ctx, $"✅ Updated **{label}** to `{trimmed}`.");
+        string? resolvedValue = ResolveSettingValue(ctx.Guild, definition.ValueKind, trimmed);
+        if (resolvedValue is null)
+        {
+            await RespondEphemeralAsync(
+                ctx,
+                $"Could not resolve `{trimmed}` for **{definition.DisplayName}**. Please pick a valid entry from the autocomplete list.");
+            return;
+        }
+
+        await settingsService.SetValueAsync(ctx.Guild.Id, settingKey, resolvedValue);
+        string formatted = SettingMetadata.FormatDiscordValue(settingKey, resolvedValue);
+        await RespondEmbedAsync(ctx, "Success", $"Changed **{definition.DisplayName}** to {formatted}!", DiscordColor.Green);
     }
 
     [SlashCommand("remove", "Removes a configured server setting.")]
@@ -139,8 +155,60 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
         await RespondEphemeralAsync(ctx, message);
     }
 
+    private static string? ResolveSettingValue(DiscordGuild guild, SettingValueKind kind, string input)
+    {
+        if (string.IsNullOrWhiteSpace(input))
+        {
+            return null;
+        }
+
+        if (kind == SettingValueKind.Text)
+        {
+            return input;
+        }
+
+        if (kind == SettingValueKind.Role)
+        {
+            if (ulong.TryParse(input, out ulong roleId) && guild.Roles.ContainsKey(roleId))
+            {
+                return roleId.ToString();
+            }
+
+            string cleanName = input.TrimStart('@');
+            DiscordRole? role = guild.Roles.Values.FirstOrDefault(
+                r => r.Name.Equals(cleanName, StringComparison.OrdinalIgnoreCase));
+            return role?.Id.ToString();
+        }
+
+        if (ulong.TryParse(input, out ulong channelId) && guild.Channels.ContainsKey(channelId))
+        {
+            return channelId.ToString();
+        }
+
+        string cleanChannel = input
+            .Replace("🔊", string.Empty, StringComparison.Ordinal)
+            .Replace("📁", string.Empty, StringComparison.Ordinal)
+            .TrimStart('#', ' ');
+        DiscordChannel? channel = guild.Channels.Values.FirstOrDefault(
+            c => c.Name.Equals(cleanChannel, StringComparison.OrdinalIgnoreCase));
+        return channel?.Id.ToString();
+    }
+
     private static Task RespondEphemeralAsync(InteractionContext ctx, string content)
         => ctx.CreateResponseAsync(
             InteractionResponseType.ChannelMessageWithSource,
             new DiscordInteractionResponseBuilder().WithContent(content).AsEphemeral());
+
+    private static Task RespondEmbedAsync(InteractionContext ctx, string title, string description, DiscordColor color)
+    {
+        DiscordEmbed embed = new DiscordEmbedBuilder()
+            .WithTitle(title)
+            .WithDescription(description)
+            .WithColor(color)
+            .Build();
+
+        return ctx.CreateResponseAsync(
+            InteractionResponseType.ChannelMessageWithSource,
+            new DiscordInteractionResponseBuilder().AddEmbed(embed).AsEphemeral());
+    }
 }

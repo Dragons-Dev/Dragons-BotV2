@@ -30,11 +30,15 @@ public sealed class AutocompleteHelperTests
     [Fact]
     public void SettingMetadata_TryParseMatchesEnumNameAndDisplayName()
     {
-        Assert.True(SettingMetadata.TryParse("LogChannelId", out SettingKey byEnum));
-        Assert.Equal(SettingKey.LogChannelId, byEnum);
+        Assert.True(SettingMetadata.TryParse("ModLogChannel", out SettingKey byEnum));
+        Assert.Equal(SettingKey.ModLogChannel, byEnum);
 
-        Assert.True(SettingMetadata.TryParse("log channel", out SettingKey byDisplay));
-        Assert.Equal(SettingKey.LogChannelId, byDisplay);
+        Assert.True(SettingMetadata.TryParse("mod log channel", out SettingKey byDisplay));
+        Assert.Equal(SettingKey.ModLogChannel, byDisplay);
+
+        Assert.Equal("<@&123>", SettingMetadata.FormatDiscordValue(SettingKey.TeamRole, "123"));
+        Assert.Equal("<#456>", SettingMetadata.FormatDiscordValue(SettingKey.ModLogChannel, "456"));
+        Assert.Equal("`Scales`", SettingMetadata.FormatDiscordValue(SettingKey.CurrencyName, "Scales"));
 
         Assert.False(SettingMetadata.TryParse("unknown_key", out _));
     }

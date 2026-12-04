@@ -16,21 +16,21 @@ public sealed class SettingsRepositoryTests
         EfSettingsRepository repository = new(factory);
         const ulong guildId = 123456789012345678UL;
 
-        GuildSetting inserted = await repository.UpsertAsync(guildId, SettingKey.LogChannelId, "987654321");
+        GuildSetting inserted = await repository.UpsertAsync(guildId, SettingKey.ModLogChannel, "987654321");
         Assert.Equal(guildId, inserted.GuildId);
         Assert.Equal("987654321", inserted.Value);
 
-        GuildSetting updated = await repository.UpsertAsync(guildId, SettingKey.LogChannelId, "111222333");
+        GuildSetting updated = await repository.UpsertAsync(guildId, SettingKey.ModLogChannel, "111222333");
         Assert.Equal(inserted.Id, updated.Id);
         Assert.Equal("111222333", updated.Value);
 
-        GuildSetting? fetched = await repository.GetAsync(guildId, SettingKey.LogChannelId);
+        GuildSetting? fetched = await repository.GetAsync(guildId, SettingKey.ModLogChannel);
         Assert.NotNull(fetched);
         Assert.Equal("111222333", fetched.Value);
 
-        bool deleted = await repository.DeleteAsync(guildId, SettingKey.LogChannelId);
+        bool deleted = await repository.DeleteAsync(guildId, SettingKey.ModLogChannel);
         Assert.True(deleted);
-        Assert.Null(await repository.GetAsync(guildId, SettingKey.LogChannelId));
+        Assert.Null(await repository.GetAsync(guildId, SettingKey.ModLogChannel));
     }
 
     [Fact]
