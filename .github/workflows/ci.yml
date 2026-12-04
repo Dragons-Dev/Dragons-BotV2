@@ -1,0 +1,32 @@
+name: .NET CI
+
+on:
+  push:
+    branches: [v4-csharp, main]
+  pull_request:
+    branches: [v4-csharp, main]
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore dependencies
+        run: dotnet restore DragonsDev.slnx
+
+      - name: Check formatting
+        run: dotnet format DragonsDev.slnx --verify-no-changes --no-restore
+
+      - name: Build
+        run: dotnet build DragonsDev.slnx --configuration Release --no-restore
+
+      - name: Test
+        run: dotnet test DragonsDev.slnx --configuration Release --no-build --verbosity normal

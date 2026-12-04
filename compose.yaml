@@ -1,11 +1,36 @@
 services:
+  postgres:
+    image: postgres:17-alpine
+    container_name: dragons_bot_postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-dragonsbot}
+      POSTGRES_USER: ${POSTGRES_USER:-dragonsbot}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change_me_in_production}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-dragonsbot} -d ${POSTGRES_DB:-dragonsbot}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
   dragons-bot:
-    image: ghcr.io/dragons-dev/dragons-botv2:latest
+    build:
+      context: .
+      dockerfile: Dockerfile
     container_name: dragons_bot
     restart: unless-stopped
-
+    depends_on:
+      postgres:
+        condition: service_healthy
     env_file:
       - .env
+    environment:
+      Database__Provider: PostgreSQL
+      Database__ConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-dragonsbot};Username=${POSTGRES_USER:-dragonsbot};Password=${POSTGRES_PASSWORD:-change_me_in_production}
+    ports:
+      - "8080:8080"
 
-    volumes:
-      - ./data:/home/container/data
+volumes:
+  postgres_data:

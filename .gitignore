@@ -1,0 +1,40 @@
+# .NET Build & IDE
+bin/
+obj/
+out/
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+*.userosscache
+*.sln.docstates
+TestResults/
+coverage*.xml
+*.trx
+
+# Local runtime data & secrets
+.env
+appsettings.Development.json
+appsettings.Local.json
+data/
+logs/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
+*.sqlite3
+
+# Legacy local tool caches (in case workspace switches between Python main and v4-csharp)
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.complexipy_cache/
+*.pyc
+
+# OS
+.DS_Store
+Thumbs.db

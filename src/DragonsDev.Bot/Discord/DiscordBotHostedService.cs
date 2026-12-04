@@ -1,0 +1,143 @@
+using System.Reflection;
+using DisCatSharp;
+using DisCatSharp.ApplicationCommands;
+using DisCatSharp.Entities;
+using DisCatSharp.Enums;
+using DisCatSharp.EventArgs;
+using DragonsDev.Bot.Options;
+using DragonsDev.Core.Abstractions;
+using Microsoft.Extensions.Options;
+
+namespace DragonsDev.Bot.Discord;
+
+public sealed class DiscordBotHostedService(
+    IOptions<DiscordOptions> options,
+    IServiceProvider serviceProvider,
+    ILoggerFactory loggerFactory,
+    ApplicationEmojiCache emojiCache,
+    ILogger<DiscordBotHostedService> logger) : IHostedService, IBotStatusProvider, IAsyncDisposable
+{
+    private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
+    private readonly string _version = Assembly.GetExecutingAssembly().GetName().Version?.ToString(3) ?? "4.0.0";
+    private DiscordClient? _client;
+    private volatile bool _isConnected;
+
+    public BotStatusSnapshot GetSnapshot()
+    {
+        DiscordClient? client = _client;
+        string username = client?.CurrentUser?.Username ?? "offline";
+        int guildCount = client?.Guilds.Count ?? 0;
+        int pingMs = client?.Ping ?? 0;
+
+        return new BotStatusSnapshot(
+            IsConnected: _isConnected && client is not null,
+            BotUsername: username,
+            GuildCount: guildCount,
+            GatewayPingMs: pingMs,
+            StartedAt: _startedAt,
+            Uptime: DateTimeOffset.UtcNow - _startedAt,
+            Version: _version);
+    }
+
+    public async Task StartAsync(CancellationToken cancellationToken)
+    {
+        DiscordOptions discordOptions = options.Value;
+        if (string.IsNullOrWhiteSpace(discordOptions.Token))
+        {
+            logger.LogWarning(
+                "Discord:Token is not configured. Skipping Discord gateway connection; web API remains active.");
+            return;
+        }
+
+        DiscordConfiguration config = new()
+        {
+            Token = discordOptions.Token,
+            TokenType = TokenType.Bot,
+            Intents = DiscordIntents.AllUnprivileged,
+            LoggerFactory = loggerFactory,
+            ServiceProvider = serviceProvider,
+            AutoReconnect = true,
+        };
+
+        _client = new DiscordClient(config);
+
+        ApplicationCommandsExtension appCommands = _client.UseApplicationCommands(new ApplicationCommandsConfiguration
+        {
+            ServiceProvider = serviceProvider,
+        });
+
+        Assembly commandAssembly = Assembly.GetExecutingAssembly();
+        if (discordOptions.DebugGuildId is > 0)
+        {
+            appCommands.RegisterGuildCommands(commandAssembly, discordOptions.DebugGuildId.Value);
+            logger.LogInformation(
+                "Registered slash commands for debug guild {GuildId}.",
+                discordOptions.DebugGuildId.Value);
+        }
+        else
+        {
+            appCommands.RegisterGlobalCommands(commandAssembly);
+            logger.LogInformation("Registered global slash commands.");
+        }
+
+        _client.ClientErrored += OnClientErroredAsync;
+        _client.Ready += OnReadyAsync;
+        _client.SocketClosed += OnSocketClosedAsync;
+
+        await _client.ConnectAsync(
+            new DiscordActivity("Dragons-Bot v4 (.NET 10)", ActivityType.Custom),
+            UserStatus.Online);
+
+        logger.LogInformation("Discord client connection initiated.");
+    }
+
+    public async Task StopAsync(CancellationToken cancellationToken)
+    {
+        _isConnected = false;
+        if (_client is not null)
+        {
+            logger.LogInformation("Disconnecting Discord client...");
+            await _client.DisconnectAsync();
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        _client?.Dispose();
+        _client = null;
+        return ValueTask.CompletedTask;
+    }
+
+    private async Task OnReadyAsync(DiscordClient sender, ReadyEventArgs args)
+    {
+        _isConnected = true;
+        logger.LogInformation(
+            "Connected as {Username} ({UserId}) on {GuildCount} guild(s).",
+            sender.CurrentUser.Username,
+            sender.CurrentUser.Id,
+            sender.Guilds.Count);
+
+        string dragonScalePath = Path.Combine(
+            AppContext.BaseDirectory,
+            options.Value.EmojiAssetsPath,
+            "dragon_scale.png");
+
+        await emojiCache.EnsureEmojiAsync(sender, "dragon_scale", dragonScalePath);
+    }
+
+    private Task OnSocketClosedAsync(DiscordClient sender, SocketCloseEventArgs args)
+    {
+        _isConnected = false;
+        logger.LogWarning(
+            "Discord gateway socket closed (Code: {CloseCode}, Message: {CloseMessage}).",
+            args.CloseCode,
+            args.CloseMessage);
+        return Task.CompletedTask;
+    }
+
+    private Task OnClientErroredAsync(DiscordClient sender, ClientErrorEventArgs args)
+    {
+        logger.LogError(args.Exception, "Discord client error in event '{EventName}'.", args.EventName);
+        return Task.CompletedTask;
+    }
+}
