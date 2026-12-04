@@ -230,11 +230,12 @@ class TestModerationCommands(unittest.IsolatedAsyncioTestCase):
     @patch("extensions.moderation.warn.confirm_moderation_action", new_callable=AsyncMock, return_value=True)
     async def test_warn_dispatches_for_valid_user(self, mock_confirm: AsyncMock) -> None:
         cog = Warn(self.client)
-        cog.warn.cog = cog
+        warn_cmd = cog.warn
+        warn_cmd.cog = cog
         ctx = _make_ctx(caller_role_pos=5, bot_role_pos=10)
         target = _make_member(21, role_pos=2)
 
-        await cog.warn(ctx, target, "language")
+        await warn_cmd(ctx, target, "language")
         mock_confirm.assert_awaited_once()
         self.client.dispatch.assert_called_once_with(
             "moderation_action",
