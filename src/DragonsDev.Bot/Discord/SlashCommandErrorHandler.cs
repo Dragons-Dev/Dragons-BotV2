@@ -4,6 +4,7 @@ using DisCatSharp.ApplicationCommands.EventArgs;
 using DisCatSharp.ApplicationCommands.Exceptions;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
+using DragonsDev.Bot.Discord.UI;
 
 namespace DragonsDev.Bot.Discord;
 
@@ -12,7 +13,7 @@ public sealed class SlashCommandErrorHandler(ILogger<SlashCommandErrorHandler> l
     public async Task HandleAsync(ApplicationCommandsExtension sender, SlashCommandErrorEventArgs args)
     {
         string commandName = args.Context.CommandName;
-        string userMessage;
+        DiscordEmbed embed;
 
         if (args.Exception is SlashExecutionChecksFailedException)
         {
@@ -22,7 +23,10 @@ public sealed class SlashCommandErrorHandler(ILogger<SlashCommandErrorHandler> l
                 args.Context.User.Id,
                 args.Context.Guild?.Id);
 
-            userMessage = "You do not have the required permissions to run this command.";
+            embed = BotEmbeds.Warning(
+                    "Missing Permissions",
+                    "You do not have the required permissions to run this command.")
+                .Build();
         }
         else if (args.Exception is ArgumentException argEx)
         {
@@ -32,7 +36,7 @@ public sealed class SlashCommandErrorHandler(ILogger<SlashCommandErrorHandler> l
                 commandName,
                 args.Context.User.Id);
 
-            userMessage = $"Invalid input: {argEx.Message}";
+            embed = BotEmbeds.Warning("Invalid Input", argEx.Message).Build();
         }
         else
         {
@@ -43,18 +47,21 @@ public sealed class SlashCommandErrorHandler(ILogger<SlashCommandErrorHandler> l
                 args.Context.User.Id,
                 args.Context.Guild?.Id);
 
-            userMessage = "An unexpected error occurred while running this command. Please try again later.";
+            embed = BotEmbeds.Error(
+                    "Command Failed",
+                    "An unexpected error occurred while running this command. Please try again later.")
+                .Build();
         }
 
-        await TrySendEphemeralErrorAsync(args.Context, userMessage);
+        await TrySendEphemeralErrorAsync(args.Context, embed);
     }
 
-    private async Task TrySendEphemeralErrorAsync(InteractionContext ctx, string message)
+    private async Task TrySendEphemeralErrorAsync(InteractionContext ctx, DiscordEmbed embed)
     {
         try
         {
             DiscordInteractionResponseBuilder response = new DiscordInteractionResponseBuilder()
-                .WithContent($"⚠️ {message}")
+                .AddEmbed(embed)
                 .AsEphemeral();
 
             await ctx.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, response);
@@ -64,12 +71,12 @@ public sealed class SlashCommandErrorHandler(ILogger<SlashCommandErrorHandler> l
             try
             {
                 await ctx.FollowUpAsync(new DiscordFollowupMessageBuilder()
-                    .WithContent($"⚠️ {message}")
+                    .AddEmbed(embed)
                     .AsEphemeral());
             }
             catch (Exception followUpEx)
             {
-                logger.LogDebug(followUpEx, "Failed to deliver ephemeral error message for '/{CommandName}'.", ctx.CommandName);
+                logger.LogDebug(followUpEx, "Failed to deliver ephemeral error embed for '/{CommandName}'.", ctx.CommandName);
             }
         }
     }

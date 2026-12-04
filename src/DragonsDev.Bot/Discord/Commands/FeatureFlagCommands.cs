@@ -5,6 +5,7 @@ using DisCatSharp.ApplicationCommands.Context;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
 using DragonsDev.Bot.Discord.Autocomplete;
+using DragonsDev.Bot.Discord.UI;
 using DragonsDev.Core.Entities;
 using DragonsDev.Core.Metadata;
 using DragonsDev.Core.Services;
@@ -23,7 +24,7 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
@@ -36,7 +37,12 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
 
         if (relevant.Count == 0)
         {
-            await RespondEphemeralAsync(ctx, "No custom feature flags are configured (all features default to enabled).");
+            await RespondAsync(
+                ctx,
+                BotEmbeds.Info(
+                    "Feature Flags",
+                    "No custom feature flags are configured (all features default to enabled).",
+                    ctx.Guild.Name));
             return;
         }
 
@@ -49,16 +55,7 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
             sb.AppendLine($"• **{displayName}** (`{flag.FeatureKey}`, {scope}): {state}");
         }
 
-        DiscordEmbed embed = new DiscordEmbedBuilder()
-            .WithTitle($"Feature Flags — {ctx.Guild.Name}")
-            .WithDescription(sb.ToString())
-            .WithColor(DiscordColor.Blurple)
-            .WithTimestamp(DateTimeOffset.UtcNow)
-            .Build();
-
-        await ctx.CreateResponseAsync(
-            InteractionResponseType.ChannelMessageWithSource,
-            new DiscordInteractionResponseBuilder().AddEmbed(embed).AsEphemeral());
+        await RespondAsync(ctx, BotEmbeds.Primary("🚩 Feature Flags", sb.ToString(), ctx.Guild.Name));
     }
 
     [SlashCommand("status", "Checks the effective status of a feature on this server.")]
@@ -69,15 +66,18 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
         string normalized = feature.Trim().ToLowerInvariant();
         string displayName = FeatureMetadata.GetDisplayName(normalized);
         bool enabled = await featureFlagService.IsEnabledAsync(normalized, ctx.Guild.Id);
-        string state = enabled ? "✅ enabled" : "❌ disabled";
-        await RespondEphemeralAsync(ctx, $"Feature **{displayName}** (`{normalized}`) is currently **{state}** on this server.");
+        string state = enabled ? "✅ Enabled" : "❌ Disabled";
+
+        await RespondAsync(
+            ctx,
+            BotEmbeds.Info("Feature Status", $"**{displayName}** (`{normalized}`) is currently **{state}**.", ctx.Guild.Name));
     }
 
     [SlashCommand("set", "Enables or disables a feature override for this server.")]
@@ -89,14 +89,20 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
         FeatureFlag saved = await featureFlagService.SetFlagAsync(feature, enabled, ctx.Guild.Id);
         string displayName = FeatureMetadata.GetDisplayName(saved.FeatureKey);
-        string state = saved.IsEnabled ? "✅ enabled" : "❌ disabled";
-        await RespondEphemeralAsync(ctx, $"Server override for **{displayName}** (`{saved.FeatureKey}`) is now **{state}**.");
+        string state = saved.IsEnabled ? "✅ Enabled" : "❌ Disabled";
+
+        await RespondAsync(
+            ctx,
+            BotEmbeds.Success(
+                "Feature Updated",
+                $"Server override for **{displayName}** (`{saved.FeatureKey}`) is now **{state}**.",
+                ctx.Guild.Name));
     }
 
     [SlashCommand("reset", "Clears this server's override so the global default applies.")]
@@ -107,22 +113,23 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
         string normalized = feature.Trim().ToLowerInvariant();
         string displayName = FeatureMetadata.GetDisplayName(normalized);
         bool cleared = await featureFlagService.ClearOverrideAsync(normalized, ctx.Guild.Id);
-        string message = cleared
-            ? $"✅ Cleared server override for **{displayName}** (`{normalized}`)."
-            : $"No server override was set for **{displayName}** (`{normalized}`).";
 
-        await RespondEphemeralAsync(ctx, message);
+        DiscordEmbedBuilder embed = cleared
+            ? BotEmbeds.Success("Override Cleared", $"Cleared server override for **{displayName}** (`{normalized}`).", ctx.Guild.Name)
+            : BotEmbeds.Info("No Override", $"No server override was set for **{displayName}** (`{normalized}`).", ctx.Guild.Name);
+
+        await RespondAsync(ctx, embed);
     }
 
-    private static Task RespondEphemeralAsync(InteractionContext ctx, string content)
+    private static Task RespondAsync(InteractionContext ctx, DiscordEmbedBuilder embed)
         => ctx.CreateResponseAsync(
             InteractionResponseType.ChannelMessageWithSource,
-            new DiscordInteractionResponseBuilder().WithContent(content).AsEphemeral());
+            new DiscordInteractionResponseBuilder().AddEmbed(embed.Build()).AsEphemeral());
 }

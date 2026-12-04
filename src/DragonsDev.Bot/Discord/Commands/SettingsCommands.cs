@@ -4,6 +4,7 @@ using DisCatSharp.ApplicationCommands.Context;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
 using DragonsDev.Bot.Discord.Autocomplete;
+using DragonsDev.Bot.Discord.UI;
 using DragonsDev.Core.Entities;
 using DragonsDev.Core.Enums;
 using DragonsDev.Core.Metadata;
@@ -23,15 +24,12 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
         IReadOnlyList<GuildSetting> settings = await settingsService.GetGuildSettingsAsync(ctx.Guild.Id);
-        DiscordEmbedBuilder embed = new DiscordEmbedBuilder()
-            .WithTitle($"Guild Settings — {ctx.Guild.Name}")
-            .WithColor(DiscordColor.Orange)
-            .WithTimestamp(DateTimeOffset.UtcNow);
+        DiscordEmbedBuilder embed = BotEmbeds.Primary("⚙️ Server Settings", footer: ctx.Guild.Name);
 
         if (settings.Count == 0)
         {
@@ -47,9 +45,7 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
             }
         }
 
-        await ctx.CreateResponseAsync(
-            InteractionResponseType.ChannelMessageWithSource,
-            new DiscordInteractionResponseBuilder().AddEmbed(embed.Build()).AsEphemeral());
+        await RespondAsync(ctx, embed);
     }
 
     [SlashCommand("get", "Gets the current value of a server setting.")]
@@ -60,23 +56,25 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
         if (!SettingMetadata.TryParse(key, out SettingKey settingKey))
         {
-            await RespondEphemeralAsync(ctx, $"Unknown setting `{key}`. Please pick a value from the autocomplete list.");
+            await RespondAsync(
+                ctx,
+                BotEmbeds.Warning("Unknown Setting", $"Unknown setting `{key}`. Please pick a value from the autocomplete list."));
             return;
         }
 
         string label = SettingMetadata.GetDisplayName(settingKey);
         string? value = await settingsService.GetValueAsync(ctx.Guild.Id, settingKey);
-        string message = value is null
-            ? $"Setting **{label}** is not set for this server."
-            : $"Setting **{label}** is currently set to {SettingMetadata.FormatDiscordValue(settingKey, value)}.";
+        string description = value is null
+            ? $"**{label}** is not configured for this server."
+            : $"**{label}** is set to {SettingMetadata.FormatDiscordValue(settingKey, value)}.";
 
-        await RespondEphemeralAsync(ctx, message);
+        await RespondAsync(ctx, BotEmbeds.Info("Server Setting", description, ctx.Guild.Name));
     }
 
     [SlashCommand("set", "Sets or removes a server setting.")]
@@ -89,13 +87,15 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
         if (!SettingMetadata.TryParse(key, out SettingKey settingKey))
         {
-            await RespondEphemeralAsync(ctx, $"Unknown setting `{key}`. Please pick a value from the autocomplete list.");
+            await RespondAsync(
+                ctx,
+                BotEmbeds.Warning("Unknown Setting", $"Unknown setting `{key}`. Please pick a value from the autocomplete list."));
             return;
         }
 
@@ -106,26 +106,30 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
             || trimmed.Equals(SettingValueAutocompleteProvider.RemoveLabel, StringComparison.OrdinalIgnoreCase))
         {
             bool removed = await settingsService.RemoveAsync(ctx.Guild.Id, settingKey);
-            string desc = removed
-                ? $"Removed **{definition.DisplayName}**!"
-                : $"**{definition.DisplayName}** was not configured.";
+            DiscordEmbedBuilder removeEmbed = removed
+                ? BotEmbeds.Success("Setting Removed", $"Removed **{definition.DisplayName}**.", ctx.Guild.Name)
+                : BotEmbeds.Info("Not Configured", $"**{definition.DisplayName}** was not configured.", ctx.Guild.Name);
 
-            await RespondEmbedAsync(ctx, "Success", desc, DiscordColor.Green);
+            await RespondAsync(ctx, removeEmbed);
             return;
         }
 
         string? resolvedValue = ResolveSettingValue(ctx.Guild, definition.ValueKind, trimmed);
         if (resolvedValue is null)
         {
-            await RespondEphemeralAsync(
+            await RespondAsync(
                 ctx,
-                $"Could not resolve `{trimmed}` for **{definition.DisplayName}**. Please pick a valid entry from the autocomplete list.");
+                BotEmbeds.Warning(
+                    "Invalid Value",
+                    $"Could not resolve `{trimmed}` for **{definition.DisplayName}**. Please pick an entry from the autocomplete list."));
             return;
         }
 
         await settingsService.SetValueAsync(ctx.Guild.Id, settingKey, resolvedValue);
         string formatted = SettingMetadata.FormatDiscordValue(settingKey, resolvedValue);
-        await RespondEmbedAsync(ctx, "Success", $"Changed **{definition.DisplayName}** to {formatted}!", DiscordColor.Green);
+        await RespondAsync(
+            ctx,
+            BotEmbeds.Success("Setting Updated", $"Changed **{definition.DisplayName}** to {formatted}.", ctx.Guild.Name));
     }
 
     [SlashCommand("remove", "Removes a configured server setting.")]
@@ -136,23 +140,25 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
     {
         if (ctx.Guild is null)
         {
-            await RespondEphemeralAsync(ctx, "This command can only be used in a server.");
+            await RespondAsync(ctx, BotEmbeds.Warning("Server Only", "This command can only be used in a server."));
             return;
         }
 
         if (!SettingMetadata.TryParse(key, out SettingKey settingKey))
         {
-            await RespondEphemeralAsync(ctx, $"Unknown setting `{key}`. Please pick a value from the autocomplete list.");
+            await RespondAsync(
+                ctx,
+                BotEmbeds.Warning("Unknown Setting", $"Unknown setting `{key}`. Please pick a value from the autocomplete list."));
             return;
         }
 
         string label = SettingMetadata.GetDisplayName(settingKey);
         bool removed = await settingsService.RemoveAsync(ctx.Guild.Id, settingKey);
-        string message = removed
-            ? $"✅ Removed setting **{label}**."
-            : $"Setting **{label}** was not configured.";
+        DiscordEmbedBuilder embed = removed
+            ? BotEmbeds.Success("Setting Removed", $"Removed **{label}**.", ctx.Guild.Name)
+            : BotEmbeds.Info("Not Configured", $"**{label}** was not configured.", ctx.Guild.Name);
 
-        await RespondEphemeralAsync(ctx, message);
+        await RespondAsync(ctx, embed);
     }
 
     private static string? ResolveSettingValue(DiscordGuild guild, SettingValueKind kind, string input)
@@ -194,21 +200,8 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
         return channel?.Id.ToString();
     }
 
-    private static Task RespondEphemeralAsync(InteractionContext ctx, string content)
+    private static Task RespondAsync(InteractionContext ctx, DiscordEmbedBuilder embed)
         => ctx.CreateResponseAsync(
             InteractionResponseType.ChannelMessageWithSource,
-            new DiscordInteractionResponseBuilder().WithContent(content).AsEphemeral());
-
-    private static Task RespondEmbedAsync(InteractionContext ctx, string title, string description, DiscordColor color)
-    {
-        DiscordEmbed embed = new DiscordEmbedBuilder()
-            .WithTitle(title)
-            .WithDescription(description)
-            .WithColor(color)
-            .Build();
-
-        return ctx.CreateResponseAsync(
-            InteractionResponseType.ChannelMessageWithSource,
-            new DiscordInteractionResponseBuilder().AddEmbed(embed).AsEphemeral());
-    }
+            new DiscordInteractionResponseBuilder().AddEmbed(embed.Build()).AsEphemeral());
 }

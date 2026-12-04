@@ -5,6 +5,7 @@ using DisCatSharp.ApplicationCommands.Attributes;
 using DisCatSharp.ApplicationCommands.Context;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
+using DragonsDev.Bot.Discord.UI;
 using DragonsDev.Core.Abstractions;
 
 namespace DragonsDev.Bot.Discord.Commands;
@@ -16,11 +17,16 @@ public sealed class GeneralCommands(IBotStatusProvider statusProvider) : Applica
     {
         BotStatusSnapshot status = statusProvider.GetSnapshot();
 
-        DiscordInteractionResponseBuilder response = new DiscordInteractionResponseBuilder()
-            .WithContent($"🏓 Pong! Gateway latency: **{status.GatewayPingMs} ms** | Uptime: **{FormatUptime(status.Uptime)}**")
-            .AsEphemeral();
+        DiscordEmbed embed = BotEmbeds.Info(
+                "Pong!",
+                footer: $"v{status.Version}")
+            .AddField(new DiscordEmbedField("Gateway Latency", $"**{status.GatewayPingMs} ms**", inline: true))
+            .AddField(new DiscordEmbedField("Uptime", $"**{FormatUptime(status.Uptime)}**", inline: true))
+            .Build();
 
-        await ctx.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, response);
+        await ctx.CreateResponseAsync(
+            InteractionResponseType.ChannelMessageWithSource,
+            new DiscordInteractionResponseBuilder().AddEmbed(embed).AsEphemeral());
     }
 
     [SlashCommand("botstats", "Displays runtime and bot status metrics.")]
@@ -29,22 +35,19 @@ public sealed class GeneralCommands(IBotStatusProvider statusProvider) : Applica
         BotStatusSnapshot status = statusProvider.GetSnapshot();
         double memoryMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0);
 
-        DiscordEmbed embed = new DiscordEmbedBuilder()
-            .WithTitle($"📊 Dragons-Bot v{status.Version}")
-            .WithColor(DiscordColor.Blurple)
+        DiscordEmbed embed = BotEmbeds.Primary(
+                "📊 Bot Statistics",
+                footer: $"v{status.Version}")
             .AddField(new DiscordEmbedField("Runtime", RuntimeInformation.FrameworkDescription, inline: true))
             .AddField(new DiscordEmbedField("Latency", $"{status.GatewayPingMs} ms", inline: true))
             .AddField(new DiscordEmbedField("Guilds", status.GuildCount.ToString(), inline: true))
             .AddField(new DiscordEmbedField("Uptime", FormatUptime(status.Uptime), inline: true))
             .AddField(new DiscordEmbedField("Memory (RSS)", $"{memoryMb:F1} MB", inline: true))
-            .WithTimestamp(DateTimeOffset.UtcNow)
             .Build();
 
-        DiscordInteractionResponseBuilder response = new DiscordInteractionResponseBuilder()
-            .AddEmbed(embed)
-            .AsEphemeral();
-
-        await ctx.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, response);
+        await ctx.CreateResponseAsync(
+            InteractionResponseType.ChannelMessageWithSource,
+            new DiscordInteractionResponseBuilder().AddEmbed(embed).AsEphemeral());
     }
 
     private static string FormatUptime(TimeSpan uptime)
