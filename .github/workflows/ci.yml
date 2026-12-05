@@ -20,13 +20,13 @@ jobs:
           dotnet-version: "10.0.x"
 
       - name: Restore dependencies
-        run: dotnet restore DragonsDev.slnx
+        run: dotnet restore DragonsDev.Bot.slnx
 
       - name: Check formatting
-        run: dotnet format DragonsDev.slnx --verify-no-changes --no-restore
+        run: dotnet format DragonsDev.Bot.slnx --verify-no-changes --no-restore
 
       - name: Build
-        run: dotnet build DragonsDev.slnx --configuration Release --no-restore
+        run: dotnet build DragonsDev.Bot.slnx --configuration Release --no-restore
 
       - name: Test
-        run: dotnet test DragonsDev.slnx --configuration Release --no-build --verbosity normal
+        run: dotnet test DragonsDev.Bot.slnx --configuration Release --no-build --verbosity normal

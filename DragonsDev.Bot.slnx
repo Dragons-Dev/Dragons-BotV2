@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DragonsDev.Bot.Core/DragonsDev.Bot.Core.csproj" />
+    <Project Path="src/DragonsDev.Bot.Infrastructure/DragonsDev.Bot.Infrastructure.csproj" />
+    <Project Path="src/DragonsDev.Bot.Host/DragonsDev.Bot.Host.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DragonsDev.Bot.Tests/DragonsDev.Bot.Tests.csproj" />
+  </Folder>
+</Solution>
