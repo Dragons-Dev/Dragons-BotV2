@@ -11,6 +11,8 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
 
     public DbSet<FeatureFlag> FeatureFlags => Set<FeatureFlag>();
 
+    public DbSet<TempVoiceChannel> TempVoiceChannels => Set<TempVoiceChannel>();
+
     protected override void ConfigureConventions(ModelConfigurationBuilder configurationBuilder)
     {
         base.ConfigureConventions(configurationBuilder);
@@ -71,6 +73,26 @@ public sealed class AppDbContext(DbContextOptions<AppDbContext> options) : DbCon
             entity.HasIndex(e => e.FeatureKey)
                 .IsUnique()
                 .HasFilter("\"GuildId\" IS NULL");
+        });
+
+        modelBuilder.Entity<TempVoiceChannel>(entity =>
+        {
+            entity.ToTable("temp_voice_channels");
+            entity.HasKey(e => e.ChannelId);
+
+            entity.Property(e => e.GuildId)
+                .IsRequired();
+
+            entity.Property(e => e.OwnerId)
+                .IsRequired();
+
+            entity.Property(e => e.DerivedChannelId)
+                .IsRequired();
+
+            entity.Property(e => e.CreatedAt)
+                .IsRequired();
+
+            entity.HasIndex(e => e.GuildId);
         });
 
         // SQLite does not support ORDER BY or comparisons on TEXT DateTimeOffset values;

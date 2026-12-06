@@ -111,6 +111,25 @@ public sealed class WebEndpointsTests : IClassFixture<WebEndpointsTests.TestWebA
         Assert.True(afterReset.GetProperty("isEnabled").GetBoolean());
     }
 
+    [Fact]
+    public async Task Join2CreateEndpoint_ReturnsTempChannelsAndRespectsFeatureFlag()
+    {
+        const string guildId = "999111222333444555";
+
+        HttpResponseMessage enabledResponse = await _client.GetAsync($"/api/guilds/{guildId}/voice/temp-channels");
+        Assert.Equal(HttpStatusCode.OK, enabledResponse.StatusCode);
+
+        HttpResponseMessage disableResponse = await _client.PutAsJsonAsync(
+            $"/api/guilds/{guildId}/features/join2create",
+            new { isEnabled = false });
+        Assert.Equal(HttpStatusCode.OK, disableResponse.StatusCode);
+
+        HttpResponseMessage blockedResponse = await _client.GetAsync($"/api/guilds/{guildId}/voice/temp-channels");
+        Assert.Equal(HttpStatusCode.Forbidden, blockedResponse.StatusCode);
+
+        await _client.DeleteAsync($"/api/guilds/{guildId}/features/join2create");
+    }
+
     public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
     {
         private readonly string _tempDbPath = Path.Combine(

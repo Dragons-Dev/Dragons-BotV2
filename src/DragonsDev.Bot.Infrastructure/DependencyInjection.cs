@@ -53,9 +53,11 @@ public static class DependencyInjection
 
         services.AddSingleton<ISettingsRepository, EfSettingsRepository>();
         services.AddSingleton<IFeatureFlagRepository, EfFeatureFlagRepository>();
+        services.AddSingleton<ITempVoiceChannelRepository, EfTempVoiceChannelRepository>();
 
         services.AddSingleton<SettingsService>();
         services.AddSingleton<FeatureFlagService>();
+        services.AddSingleton<Join2CreateService>();
 
         return services;
     }
