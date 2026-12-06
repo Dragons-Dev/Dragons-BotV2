@@ -17,8 +17,9 @@ coverage*.xml
 .env
 appsettings.Development.json
 appsettings.Local.json
-data/
-logs/
+/data/
+src/DragonsDev.Bot.Host/data/
+/logs/
 *.db
 *.db-shm
 *.db-wal

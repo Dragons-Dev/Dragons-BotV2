@@ -9,9 +9,9 @@
 !.env.example
 **/bin
 **/obj
-**/data
-data
-logs
+/data
+src/DragonsDev.Bot.Host/data
+/logs
 *.db
 *.db-shm
 *.db-wal
