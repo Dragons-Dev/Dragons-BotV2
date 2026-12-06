@@ -1,6 +1,8 @@
+using DisCatSharp;
 using DisCatSharp.ApplicationCommands.Attributes;
 using DisCatSharp.ApplicationCommands.Context;
 using DisCatSharp.Entities;
+using DisCatSharp.Enums;
 using DragonsDev.Bot.Core.Entities;
 using DragonsDev.Bot.Core.Metadata;
 using DragonsDev.Bot.Core.Services;
@@ -12,6 +14,13 @@ public sealed class FeatureKeyAutocompleteProvider : IAutocompleteProvider
 {
     public async Task<IEnumerable<DiscordApplicationCommandAutocompleteChoice>> Provider(AutocompleteContext context)
     {
+        if (context.Guild is null
+            || context.Member is null
+            || !context.Member.Permissions.HasPermission(Permissions.ManageGuild))
+        {
+            return [];
+        }
+
         string? query = context.FocusedOption?.Value?.ToString();
 
         Dictionary<string, AutocompleteItem> items = new(StringComparer.OrdinalIgnoreCase);
@@ -41,15 +50,14 @@ public sealed class FeatureKeyAutocompleteProvider : IAutocompleteProvider
         FeatureFlagService? featureFlagService = context.Services.GetService<FeatureFlagService>();
         if (featureFlagService is not null)
         {
-            IReadOnlyList<FeatureFlag> storedFlags = await featureFlagService.GetAllAsync();
+            IReadOnlyList<FeatureFlag> storedFlags = await featureFlagService.GetForGuildAsync(context.Guild.Id);
             foreach (FeatureFlag flag in storedFlags)
             {
-                if (!items.ContainsKey(flag.FeatureKey))
-                {
-                    items[flag.FeatureKey] = new AutocompleteItem(
+                items.TryAdd(
+                    flag.FeatureKey,
+                    new AutocompleteItem(
                         Label: flag.FeatureKey,
-                        Value: flag.FeatureKey);
-                }
+                        Value: flag.FeatureKey));
             }
         }
 

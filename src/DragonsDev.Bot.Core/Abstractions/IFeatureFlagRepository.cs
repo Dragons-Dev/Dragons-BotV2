@@ -6,6 +6,8 @@ public interface IFeatureFlagRepository
 {
     Task<FeatureFlag?> GetAsync(string featureKey, ulong? guildId = null, CancellationToken cancellationToken = default);
 
+    Task<IReadOnlyList<FeatureFlag>> GetForGuildAsync(ulong guildId, CancellationToken cancellationToken = default);
+
     Task<IReadOnlyList<FeatureFlag>> GetAllAsync(CancellationToken cancellationToken = default);
 
     Task<FeatureFlag> UpsertAsync(

@@ -1,7 +1,10 @@
 using DragonsDev.Bot.Core.Entities;
 using DragonsDev.Bot.Core.Enums;
+using DragonsDev.Bot.Core.Exceptions;
 using DragonsDev.Bot.Core.Services;
+using DragonsDev.Bot.Infrastructure.Data;
 using DragonsDev.Bot.Infrastructure.Repositories;
+using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Caching.Memory;
 using Xunit;
 
@@ -34,7 +37,7 @@ public sealed class SettingsRepositoryTests
     }
 
     [Fact]
-    public async Task SettingsService_CachesValuesAndInvalidatesOnUpdate()
+    public async Task SettingsService_CachesValuesValidatesSnowflakesAndInvalidatesOnUpdate()
     {
         await using SqliteTestContextFactory factory = await SqliteTestContextFactory.CreateAsync();
         EfSettingsRepository repository = new(factory);
@@ -50,7 +53,30 @@ public sealed class SettingsRepositoryTests
         await service.SetValueAsync(guildId, SettingKey.CurrencyName, "Gold");
         Assert.Equal("Gold", await service.GetValueAsync(guildId, SettingKey.CurrencyName));
 
+        await Assert.ThrowsAsync<DomainValidationException>(
+            () => service.SetValueAsync(guildId, SettingKey.ModLogChannel, "not-a-snowflake"));
+
+        await Assert.ThrowsAsync<DomainValidationException>(
+            () => service.SetValueAsync(guildId, SettingKey.CurrencyName, "   "));
+
         Assert.True(await service.RemoveAsync(guildId, SettingKey.CurrencyName));
         Assert.Null(await service.GetValueAsync(guildId, SettingKey.CurrencyName));
+    }
+
+    [Fact]
+    public async Task AppDbContext_SupportsDateTimeOffsetOrderingOnSqlite()
+    {
+        await using SqliteTestContextFactory factory = await SqliteTestContextFactory.CreateAsync();
+        EfSettingsRepository repository = new(factory);
+
+        await repository.UpsertAsync(1UL, SettingKey.CurrencyName, "First");
+        await repository.UpsertAsync(2UL, SettingKey.CurrencyName, "Second");
+
+        await using AppDbContext db = await factory.CreateDbContextAsync();
+        List<GuildSetting> ordered = await db.GuildSettings
+            .OrderByDescending(s => s.UpdatedAt)
+            .ToListAsync();
+
+        Assert.Equal(2, ordered.Count);
     }
 }

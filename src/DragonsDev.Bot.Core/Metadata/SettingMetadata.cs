@@ -43,18 +43,6 @@ public static class SettingMetadata
 
     public static string GetDisplayName(SettingKey key) => Get(key).DisplayName;
 
-    public static string FormatDiscordValue(SettingKey key, string rawValue)
-    {
-        SettingValueKind kind = Get(key).ValueKind;
-        return kind switch
-        {
-            SettingValueKind.Role when ulong.TryParse(rawValue, out _) => $"<@&{rawValue}>",
-            SettingValueKind.TextChannel or SettingValueKind.VoiceChannel or SettingValueKind.Category or SettingValueKind.AnyChannel
-                when ulong.TryParse(rawValue, out _) => $"<#{rawValue}>",
-            _ => $"`{rawValue}`",
-        };
-    }
-
     public static bool TryParse(string? input, out SettingKey key)
     {
         if (string.IsNullOrWhiteSpace(input))

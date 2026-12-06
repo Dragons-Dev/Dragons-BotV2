@@ -7,6 +7,7 @@ using Microsoft.Data.Sqlite;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
 
 namespace DragonsDev.Bot.Infrastructure;
 
@@ -16,23 +17,30 @@ public static class DependencyInjection
         this IServiceCollection services,
         IConfiguration configuration)
     {
-        DatabaseOptions dbOptions = configuration
-            .GetSection(DatabaseOptions.SectionName)
-            .Get<DatabaseOptions>() ?? new DatabaseOptions();
+        services.AddOptions<DatabaseOptions>()
+            .Bind(configuration.GetSection(DatabaseOptions.SectionName))
+            .Validate(
+                o => !string.IsNullOrWhiteSpace(o.ConnectionString),
+                "Database:ConnectionString must be configured.")
+            .Validate(
+                o => IsSupportedProvider(o.Provider),
+                "Database:Provider must be 'PostgreSQL' or 'Sqlite'.")
+            .ValidateOnStart();
 
-        services.Configure<DatabaseOptions>(configuration.GetSection(DatabaseOptions.SectionName));
+        services.AddSingleton<SqlitePragmaInterceptor>();
 
-        services.AddDbContextFactory<AppDbContext>(options =>
+        services.AddDbContextFactory<AppDbContext>((sp, options) =>
         {
-            if (dbOptions.Provider.Equals("PostgreSQL", StringComparison.OrdinalIgnoreCase)
-                || dbOptions.Provider.Equals("Postgres", StringComparison.OrdinalIgnoreCase))
+            DatabaseOptions dbOptions = sp.GetRequiredService<IOptions<DatabaseOptions>>().Value;
+            if (IsPostgres(dbOptions.Provider))
             {
                 options.UseNpgsql(dbOptions.ConnectionString);
             }
-            else if (dbOptions.Provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase))
+            else if (IsSqlite(dbOptions.Provider))
             {
                 EnsureSqliteDirectoryExists(dbOptions.ConnectionString);
-                options.UseSqlite(dbOptions.ConnectionString);
+                options.UseSqlite(dbOptions.ConnectionString)
+                    .AddInterceptors(sp.GetRequiredService<SqlitePragmaInterceptor>());
             }
             else
             {
@@ -51,6 +59,17 @@ public static class DependencyInjection
 
         return services;
     }
+
+    private static bool IsSupportedProvider(string? provider)
+        => IsPostgres(provider) || IsSqlite(provider);
+
+    private static bool IsPostgres(string? provider)
+        => provider is not null && (
+            provider.Equals("PostgreSQL", StringComparison.OrdinalIgnoreCase)
+            || provider.Equals("Postgres", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsSqlite(string? provider)
+        => provider is not null && provider.Equals("Sqlite", StringComparison.OrdinalIgnoreCase);
 
     private static void EnsureSqliteDirectoryExists(string connectionString)
     {

@@ -2,6 +2,7 @@ using DisCatSharp.Entities;
 using DragonsDev.Bot.Core.Enums;
 using DragonsDev.Bot.Core.Metadata;
 using DragonsDev.Bot.Host.Discord.Autocomplete;
+using DragonsDev.Bot.Host.Discord.UI;
 using Xunit;
 
 namespace DragonsDev.Bot.Tests.Host;
@@ -36,9 +37,9 @@ public sealed class AutocompleteHelperTests
         Assert.True(SettingMetadata.TryParse("mod log channel", out SettingKey byDisplay));
         Assert.Equal(SettingKey.ModLogChannel, byDisplay);
 
-        Assert.Equal("<@&123>", SettingMetadata.FormatDiscordValue(SettingKey.TeamRole, "123"));
-        Assert.Equal("<#456>", SettingMetadata.FormatDiscordValue(SettingKey.ModLogChannel, "456"));
-        Assert.Equal("`Scales`", SettingMetadata.FormatDiscordValue(SettingKey.CurrencyName, "Scales"));
+        Assert.Equal("<@&123>", DiscordSettingFormatter.FormatValue(SettingKey.TeamRole, "123"));
+        Assert.Equal("<#456>", DiscordSettingFormatter.FormatValue(SettingKey.ModLogChannel, "456"));
+        Assert.Equal("`Scales`", DiscordSettingFormatter.FormatValue(SettingKey.CurrencyName, "Scales"));
 
         Assert.False(SettingMetadata.TryParse("unknown_key", out _));
     }

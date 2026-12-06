@@ -30,7 +30,8 @@ services:
       Database__Provider: PostgreSQL
       Database__ConnectionString: Host=postgres;Port=5432;Database=${POSTGRES_DB:-dragonsbot};Username=${POSTGRES_USER:-dragonsbot};Password=${POSTGRES_PASSWORD:-change_me_in_production}
     ports:
-      - "8080:8080"
+      # Bound to localhost until pre-RC1 API authentication is implemented.
+      - "127.0.0.1:8080:8080"
 
 volumes:
   postgres_data:

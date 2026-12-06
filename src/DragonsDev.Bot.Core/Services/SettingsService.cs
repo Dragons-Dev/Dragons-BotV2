@@ -1,13 +1,19 @@
 using DragonsDev.Bot.Core.Abstractions;
 using DragonsDev.Bot.Core.Entities;
 using DragonsDev.Bot.Core.Enums;
+using DragonsDev.Bot.Core.Exceptions;
+using DragonsDev.Bot.Core.Metadata;
 using Microsoft.Extensions.Caching.Memory;
 
 namespace DragonsDev.Bot.Core.Services;
 
 public sealed class SettingsService(ISettingsRepository repository, IMemoryCache cache)
 {
+    public const int MaxValueLength = 1024;
+
     private static readonly TimeSpan CacheTtl = TimeSpan.FromMinutes(10);
+
+    private sealed record CachedSetting(string? Value);
 
     public async Task<string?> GetValueAsync(
         ulong guildId,
@@ -15,14 +21,14 @@ public sealed class SettingsService(ISettingsRepository repository, IMemoryCache
         CancellationToken cancellationToken = default)
     {
         string cacheKey = BuildCacheKey(guildId, key);
-        if (cache.TryGetValue(cacheKey, out string? cachedValue))
+        if (cache.TryGetValue(cacheKey, out CachedSetting? cached) && cached is not null)
         {
-            return cachedValue;
+            return cached.Value;
         }
 
         GuildSetting? setting = await repository.GetAsync(guildId, key, cancellationToken);
         string? value = setting?.Value;
-        cache.Set(cacheKey, value, CacheTtl);
+        cache.Set(cacheKey, new CachedSetting(value), CacheTtl);
         return value;
     }
 
@@ -37,8 +43,9 @@ public sealed class SettingsService(ISettingsRepository repository, IMemoryCache
         string value,
         CancellationToken cancellationToken = default)
     {
-        GuildSetting saved = await repository.UpsertAsync(guildId, key, value, cancellationToken);
-        cache.Set(BuildCacheKey(guildId, key), saved.Value, CacheTtl);
+        string validated = ValidateValue(key, value);
+        GuildSetting saved = await repository.UpsertAsync(guildId, key, validated, cancellationToken);
+        cache.Set(BuildCacheKey(guildId, key), new CachedSetting(saved.Value), CacheTtl);
         return saved;
     }
 
@@ -48,8 +55,37 @@ public sealed class SettingsService(ISettingsRepository repository, IMemoryCache
         CancellationToken cancellationToken = default)
     {
         bool deleted = await repository.DeleteAsync(guildId, key, cancellationToken);
-        cache.Remove(BuildCacheKey(guildId, key));
+        cache.Set(BuildCacheKey(guildId, key), new CachedSetting(null), CacheTtl);
         return deleted;
+    }
+
+    private static string ValidateValue(SettingKey key, string value)
+    {
+        if (string.IsNullOrWhiteSpace(value))
+        {
+            throw new DomainValidationException("Setting value cannot be empty.");
+        }
+
+        string trimmed = value.Trim();
+        if (trimmed.Length > MaxValueLength)
+        {
+            throw new DomainValidationException(
+                $"Setting value cannot exceed {MaxValueLength} characters.");
+        }
+
+        SettingDefinition definition = SettingMetadata.Get(key);
+        if (definition.ValueKind != SettingValueKind.Text && !ulong.TryParse(trimmed, out ulong id))
+        {
+            throw new DomainValidationException(
+                $"Setting '{definition.DisplayName}' requires a valid numeric Discord snowflake ID.");
+        }
+        else if (definition.ValueKind != SettingValueKind.Text && ulong.TryParse(trimmed, out ulong parsedId) && parsedId == 0)
+        {
+            throw new DomainValidationException(
+                $"Setting '{definition.DisplayName}' requires a non-zero Discord snowflake ID.");
+        }
+
+        return trimmed;
     }
 
     private static string BuildCacheKey(ulong guildId, SettingKey key)

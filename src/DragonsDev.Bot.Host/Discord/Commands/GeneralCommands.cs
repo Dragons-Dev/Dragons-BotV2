@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DisCatSharp.ApplicationCommands;
 using DisCatSharp.ApplicationCommands.Attributes;
@@ -33,7 +32,7 @@ public sealed class GeneralCommands(IBotStatusProvider statusProvider) : Applica
     public async Task BotStatsAsync(InteractionContext ctx)
     {
         BotStatusSnapshot status = statusProvider.GetSnapshot();
-        double memoryMb = Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0);
+        double memoryMb = Environment.WorkingSet / (1024.0 * 1024.0);
 
         DiscordEmbed embed = BotEmbeds.Primary(
                 "📊 Bot Statistics",

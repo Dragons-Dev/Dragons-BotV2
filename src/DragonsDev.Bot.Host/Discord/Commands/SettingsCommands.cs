@@ -15,10 +15,13 @@ namespace DragonsDev.Bot.Host.Discord.Commands;
 [SlashCommandGroup(
     "settings",
     "Manage server-specific bot settings.",
+    defaultMemberPermissions: (long)Permissions.ManageGuild,
     allowedContexts: [InteractionContextType.Guild])]
 [ApplicationCommandRequireUserPermissions(Permissions.ManageGuild)]
 public sealed class SettingsCommands(SettingsService settingsService) : ApplicationCommandsModule
 {
+    private const int MaxEmbedFields = 25;
+
     [SlashCommand("list", "Lists all configured settings for this server.")]
     public async Task ListAsync(InteractionContext ctx)
     {
@@ -37,10 +40,10 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
         }
         else
         {
-            foreach (GuildSetting setting in settings)
+            foreach (GuildSetting setting in settings.Take(MaxEmbedFields))
             {
                 string label = SettingMetadata.GetDisplayName(setting.Key);
-                string formatted = SettingMetadata.FormatDiscordValue(setting.Key, setting.Value);
+                string formatted = DiscordSettingFormatter.FormatValue(setting.Key, setting.Value);
                 embed.AddField(new DiscordEmbedField(label, formatted, inline: true));
             }
         }
@@ -72,7 +75,7 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
         string? value = await settingsService.GetValueAsync(ctx.Guild.Id, settingKey);
         string description = value is null
             ? $"**{label}** is not configured for this server."
-            : $"**{label}** is set to {SettingMetadata.FormatDiscordValue(settingKey, value)}.";
+            : $"**{label}** is set to {DiscordSettingFormatter.FormatValue(settingKey, value)}.";
 
         await RespondAsync(ctx, BotEmbeds.Info("Server Setting", description, ctx.Guild.Name));
     }
@@ -121,12 +124,12 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
                 ctx,
                 BotEmbeds.Warning(
                     "Invalid Value",
-                    $"Could not resolve `{trimmed}` for **{definition.DisplayName}**. Please pick an entry from the autocomplete list."));
+                    $"Could not resolve `{trimmed}` for **{definition.DisplayName}**. Please pick a valid entry from the autocomplete list."));
             return;
         }
 
         await settingsService.SetValueAsync(ctx.Guild.Id, settingKey, resolvedValue);
-        string formatted = SettingMetadata.FormatDiscordValue(settingKey, resolvedValue);
+        string formatted = DiscordSettingFormatter.FormatValue(settingKey, resolvedValue);
         await RespondAsync(
             ctx,
             BotEmbeds.Success("Setting Updated", $"Changed **{definition.DisplayName}** to {formatted}.", ctx.Guild.Name));
@@ -186,7 +189,9 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
             return role?.Id.ToString();
         }
 
-        if (ulong.TryParse(input, out ulong channelId) && guild.Channels.ContainsKey(channelId))
+        if (ulong.TryParse(input, out ulong channelId)
+            && guild.Channels.TryGetValue(channelId, out DiscordChannel? byId)
+            && DiscordSettingFormatter.MatchesChannelKind(byId, kind))
         {
             return channelId.ToString();
         }
@@ -195,9 +200,10 @@ public sealed class SettingsCommands(SettingsService settingsService) : Applicat
             .Replace("🔊", string.Empty, StringComparison.Ordinal)
             .Replace("📁", string.Empty, StringComparison.Ordinal)
             .TrimStart('#', ' ');
-        DiscordChannel? channel = guild.Channels.Values.FirstOrDefault(
-            c => c.Name.Equals(cleanChannel, StringComparison.OrdinalIgnoreCase));
-        return channel?.Id.ToString();
+        DiscordChannel? byName = guild.Channels.Values.FirstOrDefault(
+            c => DiscordSettingFormatter.MatchesChannelKind(c, kind)
+                 && c.Name.Equals(cleanChannel, StringComparison.OrdinalIgnoreCase));
+        return byName?.Id.ToString();
     }
 
     private static Task RespondAsync(InteractionContext ctx, DiscordEmbedBuilder embed)

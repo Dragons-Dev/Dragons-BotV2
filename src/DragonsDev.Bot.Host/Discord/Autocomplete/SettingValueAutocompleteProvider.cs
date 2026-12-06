@@ -1,9 +1,11 @@
+using DisCatSharp;
 using DisCatSharp.ApplicationCommands.Attributes;
 using DisCatSharp.ApplicationCommands.Context;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
 using DragonsDev.Bot.Core.Enums;
 using DragonsDev.Bot.Core.Metadata;
+using DragonsDev.Bot.Host.Discord.UI;
 
 namespace DragonsDev.Bot.Host.Discord.Autocomplete;
 
@@ -14,6 +16,14 @@ public sealed class SettingValueAutocompleteProvider : IAutocompleteProvider
 
     public Task<IEnumerable<DiscordApplicationCommandAutocompleteChoice>> Provider(AutocompleteContext context)
     {
+        // Guard against unprivileged users enumerating private guild channels/roles via autocomplete.
+        if (context.Guild is null
+            || context.Member is null
+            || !context.Member.Permissions.HasPermission(Permissions.ManageGuild))
+        {
+            return Task.FromResult(Enumerable.Empty<DiscordApplicationCommandAutocompleteChoice>());
+        }
+
         string? rawKey = context.Options
             .FirstOrDefault(o => o.Name.Equals("key", StringComparison.OrdinalIgnoreCase))
             ?.Value?.ToString();
@@ -27,24 +37,14 @@ public sealed class SettingValueAutocompleteProvider : IAutocompleteProvider
             return Task.FromResult(hint);
         }
 
-        DiscordGuild? guild = context.Guild;
-        if (guild is null)
-        {
-            return Task.FromResult(Enumerable.Empty<DiscordApplicationCommandAutocompleteChoice>());
-        }
-
         string query = (context.FocusedOption?.Value?.ToString() ?? string.Empty).Trim();
         SettingDefinition definition = SettingMetadata.Get(settingKey);
 
         List<AutocompleteItem> items = definition.ValueKind switch
         {
-            SettingValueKind.Role => BuildRoleItems(guild),
-            SettingValueKind.TextChannel => BuildChannelItems(guild, c => c.Type is ChannelType.Text or ChannelType.News),
-            SettingValueKind.VoiceChannel => BuildChannelItems(guild, c => c.Type is ChannelType.Voice or ChannelType.Stage),
-            SettingValueKind.Category => BuildChannelItems(guild, c => c.Type == ChannelType.Category),
-            SettingValueKind.AnyChannel => BuildChannelItems(guild, _ => true),
+            SettingValueKind.Role => BuildRoleItems(context.Guild),
             SettingValueKind.Text => BuildTextItems(query),
-            _ => [],
+            _ => BuildChannelItems(context.Guild, definition.ValueKind),
         };
 
         List<DiscordApplicationCommandAutocompleteChoice> choices = [];
@@ -69,11 +69,9 @@ public sealed class SettingValueAutocompleteProvider : IAutocompleteProvider
                 SearchText: r.Name))
             .ToList();
 
-    private static List<AutocompleteItem> BuildChannelItems(
-        DiscordGuild guild,
-        Func<DiscordChannel, bool> predicate)
+    private static List<AutocompleteItem> BuildChannelItems(DiscordGuild guild, SettingValueKind kind)
         => guild.Channels.Values
-            .Where(predicate)
+            .Where(c => DiscordSettingFormatter.MatchesChannelKind(c, kind))
             .OrderBy(c => c.Position)
             .Select(c => new AutocompleteItem(
                 Label: FormatChannelLabel(c),

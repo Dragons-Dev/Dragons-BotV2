@@ -5,9 +5,10 @@ using DragonsDev.Bot.Core.Abstractions;
 
 namespace DragonsDev.Bot.Host.Discord;
 
-public sealed class ApplicationEmojiCache(ILogger<ApplicationEmojiCache> logger) : IApplicationEmojiProvider
+public sealed class ApplicationEmojiCache(ILogger<ApplicationEmojiCache> logger) : IApplicationEmojiProvider, IDisposable
 {
     private readonly ConcurrentDictionary<string, string> _emojis = new(StringComparer.OrdinalIgnoreCase);
+    private readonly SemaphoreSlim _syncLock = new(1, 1);
 
     public string GetEmojiOrFallback(string name, string fallback)
         => _emojis.TryGetValue(name, out string? emoji) && !string.IsNullOrEmpty(emoji) ? emoji : fallback;
@@ -23,10 +24,15 @@ public sealed class ApplicationEmojiCache(ILogger<ApplicationEmojiCache> logger)
             return;
         }
 
+        await _syncLock.WaitAsync(cancellationToken);
         try
         {
-            IReadOnlyList<DiscordApplicationEmoji> existing = await client.GetApplicationEmojisAsync();
+            if (_emojis.ContainsKey(name))
+            {
+                return;
+            }
 
+            IReadOnlyList<DiscordApplicationEmoji> existing = await client.GetApplicationEmojisAsync();
             foreach (DiscordApplicationEmoji emoji in existing)
             {
                 _emojis[emoji.Name] = emoji.ToString();
@@ -50,9 +56,19 @@ public sealed class ApplicationEmojiCache(ILogger<ApplicationEmojiCache> logger)
             _emojis[name] = created.ToString();
             logger.LogInformation("Created application emoji '{EmojiName}': {Emoji}", name, _emojis[name]);
         }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            logger.LogDebug("Application emoji sync for '{EmojiName}' was cancelled.", name);
+        }
         catch (Exception ex)
         {
             logger.LogWarning(ex, "Failed to ensure application emoji '{EmojiName}'.", name);
         }
+        finally
+        {
+            _syncLock.Release();
+        }
     }
+
+    public void Dispose() => _syncLock.Dispose();
 }

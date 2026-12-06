@@ -4,39 +4,65 @@ using DisCatSharp.ApplicationCommands.EventArgs;
 using DisCatSharp.ApplicationCommands.Exceptions;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
+using DragonsDev.Bot.Core.Exceptions;
+using DragonsDev.Bot.Host.Discord.Checks;
 using DragonsDev.Bot.Host.Discord.UI;
+using DragonsDev.Bot.Host.Modules;
 
 namespace DragonsDev.Bot.Host.Discord;
 
-public sealed class SlashCommandErrorHandler(ILogger<SlashCommandErrorHandler> logger)
+public sealed class SlashCommandErrorHandler(
+    BotModuleRegistry moduleRegistry,
+    ILogger<SlashCommandErrorHandler> logger)
 {
     public async Task HandleAsync(ApplicationCommandsExtension sender, SlashCommandErrorEventArgs args)
     {
         string commandName = args.Context.CommandName;
         DiscordEmbed embed;
 
-        if (args.Exception is SlashExecutionChecksFailedException)
+        if (args.Exception is SlashExecutionChecksFailedException checksEx)
+        {
+            RequireFeatureAttribute? featureCheck = checksEx.FailedChecks
+                .OfType<RequireFeatureAttribute>()
+                .FirstOrDefault();
+
+            if (featureCheck is not null)
+            {
+                string displayName = moduleRegistry.GetDisplayName(featureCheck.FeatureKey);
+                logger.LogInformation(
+                    "Blocked slash command '/{CommandName}' because feature '{FeatureKey}' is disabled in guild {GuildId}.",
+                    commandName,
+                    featureCheck.FeatureKey,
+                    args.Context.Guild?.Id);
+
+                embed = BotEmbeds.Warning(
+                        "Feature Disabled",
+                        $"The **{displayName}** (`{featureCheck.FeatureKey}`) feature is currently disabled on this server.")
+                    .Build();
+            }
+            else
+            {
+                logger.LogInformation(
+                    "Permission/check failure for slash command '/{CommandName}' by user {UserId} in guild {GuildId}.",
+                    commandName,
+                    args.Context.User.Id,
+                    args.Context.Guild?.Id);
+
+                embed = BotEmbeds.Warning(
+                        "Missing Permissions",
+                        "You do not have the required permissions to run this command.")
+                    .Build();
+            }
+        }
+        else if (args.Exception is DomainValidationException validationEx)
         {
             logger.LogInformation(
-                "Permission/check failure for slash command '/{CommandName}' by user {UserId} in guild {GuildId}.",
+                "Validation failure for slash command '/{CommandName}' by user {UserId}: {Message}",
                 commandName,
                 args.Context.User.Id,
-                args.Context.Guild?.Id);
+                validationEx.Message);
 
-            embed = BotEmbeds.Warning(
-                    "Missing Permissions",
-                    "You do not have the required permissions to run this command.")
-                .Build();
-        }
-        else if (args.Exception is ArgumentException argEx)
-        {
-            logger.LogWarning(
-                argEx,
-                "Invalid argument for slash command '/{CommandName}' by user {UserId}.",
-                commandName,
-                args.Context.User.Id);
-
-            embed = BotEmbeds.Warning("Invalid Input", argEx.Message).Build();
+            embed = BotEmbeds.Warning("Invalid Input", validationEx.Message).Build();
         }
         else
         {
@@ -65,19 +91,32 @@ public sealed class SlashCommandErrorHandler(ILogger<SlashCommandErrorHandler> l
                 .AsEphemeral();
 
             await ctx.CreateResponseAsync(InteractionResponseType.ChannelMessageWithSource, response);
+            return;
         }
         catch (Exception)
         {
-            try
-            {
-                await ctx.FollowUpAsync(new DiscordFollowupMessageBuilder()
-                    .AddEmbed(embed)
-                    .AsEphemeral());
-            }
-            catch (Exception followUpEx)
-            {
-                logger.LogDebug(followUpEx, "Failed to deliver ephemeral error embed for '/{CommandName}'.", ctx.CommandName);
-            }
+            // Interaction may already be deferred or acknowledged; fall through to edit/follow-up.
+        }
+
+        try
+        {
+            await ctx.EditResponseAsync(new DiscordWebhookBuilder().AddEmbed(embed));
+            return;
+        }
+        catch (Exception)
+        {
+            // Fall through to follow-up if editing the original response is not possible.
+        }
+
+        try
+        {
+            await ctx.FollowUpAsync(new DiscordFollowupMessageBuilder()
+                .AddEmbed(embed)
+                .AsEphemeral());
+        }
+        catch (Exception followUpEx)
+        {
+            logger.LogDebug(followUpEx, "Failed to deliver ephemeral error embed for '/{CommandName}'.", ctx.CommandName);
         }
     }
 }

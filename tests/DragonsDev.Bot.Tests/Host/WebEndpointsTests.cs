@@ -4,6 +4,7 @@ using System.Text.Json;
 using DragonsDev.Bot.Core.Abstractions;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Mvc.Testing;
+using Microsoft.Data.Sqlite;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.DependencyInjection.Extensions;
@@ -47,14 +48,19 @@ public sealed class WebEndpointsTests : IClassFixture<WebEndpointsTests.TestWebA
     }
 
     [Fact]
-    public async Task GuildSettingsEndpoints_SupportCrudAndValidateKeys()
+    public async Task GuildSettingsEndpoints_SupportCrudValidateKeysAndReturnStringSnowflakes()
     {
-        const long guildId = 777111222333;
+        const string guildId = "884435317057286214";
 
         HttpResponseMessage badKeyResponse = await _client.PutAsJsonAsync(
             $"/api/guilds/{guildId}/settings/NotARealKey",
             new { value = "abc" });
         Assert.Equal(HttpStatusCode.BadRequest, badKeyResponse.StatusCode);
+
+        HttpResponseMessage badSnowflakeResponse = await _client.PutAsJsonAsync(
+            $"/api/guilds/{guildId}/settings/ModLogChannel",
+            new { value = "not-a-channel-id" });
+        Assert.Equal(HttpStatusCode.BadRequest, badSnowflakeResponse.StatusCode);
 
         HttpResponseMessage putResponse = await _client.PutAsJsonAsync(
             $"/api/guilds/{guildId}/settings/CurrencyName",
@@ -63,6 +69,8 @@ public sealed class WebEndpointsTests : IClassFixture<WebEndpointsTests.TestWebA
 
         JsonElement listPayload = await _client.GetFromJsonAsync<JsonElement>($"/api/guilds/{guildId}/settings");
         Assert.Equal(1, listPayload.GetArrayLength());
+        Assert.Equal(JsonValueKind.String, listPayload[0].GetProperty("guildId").ValueKind);
+        Assert.Equal(guildId, listPayload[0].GetProperty("guildId").GetString());
         Assert.Equal("CurrencyName", listPayload[0].GetProperty("key").GetString());
         Assert.Equal("Dragon Scales", listPayload[0].GetProperty("value").GetString());
 
@@ -78,11 +86,12 @@ public sealed class WebEndpointsTests : IClassFixture<WebEndpointsTests.TestWebA
     [Fact]
     public async Task GuildFeatureFlagEndpoints_SupportOverrideAndReset()
     {
-        const long guildId = 888111222333;
+        const string guildId = "888111222333444555";
 
         JsonElement initial = await _client.GetFromJsonAsync<JsonElement>(
             $"/api/guilds/{guildId}/features/economy");
         Assert.True(initial.GetProperty("isEnabled").GetBoolean());
+        Assert.Equal(guildId, initial.GetProperty("guildId").GetString());
 
         HttpResponseMessage putResponse = await _client.PutAsJsonAsync(
             $"/api/guilds/{guildId}/features/economy",
@@ -141,15 +150,25 @@ public sealed class WebEndpointsTests : IClassFixture<WebEndpointsTests.TestWebA
         protected override void Dispose(bool disposing)
         {
             base.Dispose(disposing);
-            if (disposing && File.Exists(_tempDbPath))
+            if (!disposing)
             {
-                try
+                return;
+            }
+
+            SqliteConnection.ClearAllPools();
+            foreach (string suffix in new[] { string.Empty, "-wal", "-shm" })
+            {
+                string path = _tempDbPath + suffix;
+                if (File.Exists(path))
                 {
-                    File.Delete(_tempDbPath);
-                }
-                catch (IOException)
-                {
-                    // Ignore transient file lock on cleanup
+                    try
+                    {
+                        File.Delete(path);
+                    }
+                    catch (IOException)
+                    {
+                        // Ignore transient file lock on cleanup
+                    }
                 }
             }
         }

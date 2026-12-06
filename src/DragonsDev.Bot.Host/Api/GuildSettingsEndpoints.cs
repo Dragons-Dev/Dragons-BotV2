@@ -11,151 +11,181 @@ public static class GuildSettingsEndpoints
 
     public sealed record UpdateFeatureFlagRequest(bool IsEnabled);
 
+    public sealed record GuildSettingDto(
+        string GuildId,
+        string Key,
+        string DisplayName,
+        string Value,
+        DateTimeOffset UpdatedAt);
+
+    public sealed record GuildFeatureFlagDto(
+        string GuildId,
+        string FeatureKey,
+        bool IsEnabled,
+        DateTimeOffset? UpdatedAt = null);
+
     public static RouteGroupBuilder MapGuildSettingsEndpoints(this IEndpointRouteBuilder app)
     {
-        RouteGroupBuilder group = app.MapGroup("/api/guilds/{guildId:long}");
+        RouteGroupBuilder group = app.MapGroup("/api/guilds/{guildId}");
 
         group.MapGet("/settings", async (
-            long guildId,
+            string guildId,
             SettingsService settingsService,
             CancellationToken cancellationToken) =>
         {
-            if (guildId <= 0)
+            if (!TryParseSnowflake(guildId, out ulong parsedGuildId))
             {
-                return Results.BadRequest(new { error = "Guild ID must be a positive integer." });
+                return Results.Problem(
+                    title: "Invalid Guild ID",
+                    detail: "Guild ID must be a valid positive Discord snowflake.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
             IReadOnlyList<GuildSetting> settings = await settingsService.GetGuildSettingsAsync(
-                (ulong)guildId,
+                parsedGuildId,
                 cancellationToken);
 
-            return Results.Ok(settings.Select(s => new
-            {
-                key = s.Key.ToString(),
-                displayName = SettingMetadata.GetDisplayName(s.Key),
-                value = s.Value,
-                updatedAt = s.UpdatedAt,
-            }));
+            return Results.Ok(settings.Select(s => new GuildSettingDto(
+                GuildId: s.GuildId.ToString(),
+                Key: s.Key.ToString(),
+                DisplayName: SettingMetadata.GetDisplayName(s.Key),
+                Value: s.Value,
+                UpdatedAt: s.UpdatedAt)));
         });
 
         group.MapPut("/settings/{key}", async (
-            long guildId,
+            string guildId,
             string key,
             UpdateSettingRequest request,
             SettingsService settingsService,
             CancellationToken cancellationToken) =>
         {
-            if (guildId <= 0)
+            if (!TryParseSnowflake(guildId, out ulong parsedGuildId))
             {
-                return Results.BadRequest(new { error = "Guild ID must be a positive integer." });
+                return Results.Problem(
+                    title: "Invalid Guild ID",
+                    detail: "Guild ID must be a valid positive Discord snowflake.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
-            if (!Enum.TryParse(key, ignoreCase: true, out SettingKey settingKey) || !Enum.IsDefined(settingKey))
+            if (!SettingMetadata.TryParse(key, out SettingKey settingKey))
             {
-                return Results.BadRequest(new { error = $"Unknown setting key '{key}'." });
-            }
-
-            if (string.IsNullOrWhiteSpace(request.Value))
-            {
-                return Results.BadRequest(new { error = "Setting value cannot be empty." });
+                return Results.Problem(
+                    title: "Unknown Setting Key",
+                    detail: $"Unknown setting key '{key}'.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
             GuildSetting saved = await settingsService.SetValueAsync(
-                (ulong)guildId,
+                parsedGuildId,
                 settingKey,
-                request.Value.Trim(),
+                request.Value,
                 cancellationToken);
 
-            return Results.Ok(new
-            {
-                key = saved.Key.ToString(),
-                value = saved.Value,
-                updatedAt = saved.UpdatedAt,
-            });
+            return Results.Ok(new GuildSettingDto(
+                GuildId: saved.GuildId.ToString(),
+                Key: saved.Key.ToString(),
+                DisplayName: SettingMetadata.GetDisplayName(saved.Key),
+                Value: saved.Value,
+                UpdatedAt: saved.UpdatedAt));
         });
 
         group.MapDelete("/settings/{key}", async (
-            long guildId,
+            string guildId,
             string key,
             SettingsService settingsService,
             CancellationToken cancellationToken) =>
         {
-            if (guildId <= 0)
+            if (!TryParseSnowflake(guildId, out ulong parsedGuildId))
             {
-                return Results.BadRequest(new { error = "Guild ID must be a positive integer." });
+                return Results.Problem(
+                    title: "Invalid Guild ID",
+                    detail: "Guild ID must be a valid positive Discord snowflake.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
-            if (!Enum.TryParse(key, ignoreCase: true, out SettingKey settingKey) || !Enum.IsDefined(settingKey))
+            if (!SettingMetadata.TryParse(key, out SettingKey settingKey))
             {
-                return Results.BadRequest(new { error = $"Unknown setting key '{key}'." });
+                return Results.Problem(
+                    title: "Unknown Setting Key",
+                    detail: $"Unknown setting key '{key}'.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
-            bool removed = await settingsService.RemoveAsync((ulong)guildId, settingKey, cancellationToken);
+            bool removed = await settingsService.RemoveAsync(parsedGuildId, settingKey, cancellationToken);
             return removed ? Results.NoContent() : Results.NotFound();
         });
 
         group.MapGet("/features/{featureKey}", async (
-            long guildId,
+            string guildId,
             string featureKey,
             FeatureFlagService featureFlagService,
             CancellationToken cancellationToken) =>
         {
-            if (guildId <= 0 || string.IsNullOrWhiteSpace(featureKey))
+            if (!TryParseSnowflake(guildId, out ulong parsedGuildId))
             {
-                return Results.BadRequest(new { error = "Valid guild ID and feature key are required." });
+                return Results.Problem(
+                    title: "Invalid Guild ID",
+                    detail: "Guild ID must be a valid positive Discord snowflake.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
-            bool isEnabled = await featureFlagService.IsEnabledAsync(featureKey, (ulong)guildId, cancellationToken);
-            return Results.Ok(new
-            {
-                guildId = (ulong)guildId,
-                featureKey = featureKey.Trim().ToLowerInvariant(),
-                isEnabled,
-            });
+            bool isEnabled = await featureFlagService.IsEnabledAsync(featureKey, parsedGuildId, cancellationToken);
+            return Results.Ok(new GuildFeatureFlagDto(
+                GuildId: parsedGuildId.ToString(),
+                FeatureKey: featureKey.Trim().ToLowerInvariant(),
+                IsEnabled: isEnabled));
         });
 
         group.MapPut("/features/{featureKey}", async (
-            long guildId,
+            string guildId,
             string featureKey,
             UpdateFeatureFlagRequest request,
             FeatureFlagService featureFlagService,
             CancellationToken cancellationToken) =>
         {
-            if (guildId <= 0 || string.IsNullOrWhiteSpace(featureKey))
+            if (!TryParseSnowflake(guildId, out ulong parsedGuildId))
             {
-                return Results.BadRequest(new { error = "Valid guild ID and feature key are required." });
+                return Results.Problem(
+                    title: "Invalid Guild ID",
+                    detail: "Guild ID must be a valid positive Discord snowflake.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
             FeatureFlag saved = await featureFlagService.SetFlagAsync(
                 featureKey,
                 request.IsEnabled,
-                (ulong)guildId,
+                parsedGuildId,
                 cancellationToken);
 
-            return Results.Ok(new
-            {
-                guildId = saved.GuildId,
-                featureKey = saved.FeatureKey,
-                isEnabled = saved.IsEnabled,
-                updatedAt = saved.UpdatedAt,
-            });
+            return Results.Ok(new GuildFeatureFlagDto(
+                GuildId: parsedGuildId.ToString(),
+                FeatureKey: saved.FeatureKey,
+                IsEnabled: saved.IsEnabled,
+                UpdatedAt: saved.UpdatedAt));
         });
 
         group.MapDelete("/features/{featureKey}", async (
-            long guildId,
+            string guildId,
             string featureKey,
             FeatureFlagService featureFlagService,
             CancellationToken cancellationToken) =>
         {
-            if (guildId <= 0 || string.IsNullOrWhiteSpace(featureKey))
+            if (!TryParseSnowflake(guildId, out ulong parsedGuildId))
             {
-                return Results.BadRequest(new { error = "Valid guild ID and feature key are required." });
+                return Results.Problem(
+                    title: "Invalid Guild ID",
+                    detail: "Guild ID must be a valid positive Discord snowflake.",
+                    statusCode: StatusCodes.Status400BadRequest);
             }
 
-            bool cleared = await featureFlagService.ClearOverrideAsync(featureKey, (ulong)guildId, cancellationToken);
+            bool cleared = await featureFlagService.ClearOverrideAsync(featureKey, parsedGuildId, cancellationToken);
             return cleared ? Results.NoContent() : Results.NotFound();
         });
 
         return group;
     }
+
+    private static bool TryParseSnowflake(string? raw, out ulong id)
+        => ulong.TryParse(raw, out id) && id > 0;
 }

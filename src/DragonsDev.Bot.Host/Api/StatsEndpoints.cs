@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using DragonsDev.Bot.Core.Abstractions;
 
@@ -13,7 +12,7 @@ public static class StatsEndpoints
         group.MapGet("/", (IBotStatusProvider botStatusProvider) =>
         {
             BotStatusSnapshot bot = botStatusProvider.GetSnapshot();
-            double memoryMb = Math.Round(Process.GetCurrentProcess().WorkingSet64 / (1024.0 * 1024.0), 2);
+            double memoryMb = Math.Round(Environment.WorkingSet / (1024.0 * 1024.0), 2);
 
             return Results.Ok(new
             {

@@ -5,20 +5,25 @@ using DisCatSharp.ApplicationCommands.Context;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
 using DragonsDev.Bot.Core.Entities;
-using DragonsDev.Bot.Core.Metadata;
 using DragonsDev.Bot.Core.Services;
 using DragonsDev.Bot.Host.Discord.Autocomplete;
 using DragonsDev.Bot.Host.Discord.UI;
+using DragonsDev.Bot.Host.Modules;
 
 namespace DragonsDev.Bot.Host.Discord.Commands;
 
 [SlashCommandGroup(
     "feature",
     "Inspect and toggle feature flags for this server.",
+    defaultMemberPermissions: (long)Permissions.ManageGuild,
     allowedContexts: [InteractionContextType.Guild])]
 [ApplicationCommandRequireUserPermissions(Permissions.ManageGuild)]
-public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) : ApplicationCommandsModule
+public sealed class FeatureFlagCommands(
+    FeatureFlagService featureFlagService,
+    BotModuleRegistry moduleRegistry) : ApplicationCommandsModule
 {
+    private const int MaxEmbedDescriptionLength = 3900;
+
     [SlashCommand("list", "Lists configured global and server feature flags.")]
     public async Task ListAsync(InteractionContext ctx)
     {
@@ -28,13 +33,7 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
             return;
         }
 
-        IReadOnlyList<FeatureFlag> allFlags = await featureFlagService.GetAllAsync();
-        List<FeatureFlag> relevant = allFlags
-            .Where(f => f.GuildId is null || f.GuildId == ctx.Guild.Id)
-            .OrderBy(f => f.FeatureKey)
-            .ThenBy(f => f.GuildId.HasValue)
-            .ToList();
-
+        IReadOnlyList<FeatureFlag> relevant = await featureFlagService.GetForGuildAsync(ctx.Guild.Id);
         if (relevant.Count == 0)
         {
             await RespondAsync(
@@ -51,8 +50,16 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
         {
             string scope = flag.GuildId.HasValue ? "Server" : "Global";
             string state = flag.IsEnabled ? "✅ Enabled" : "❌ Disabled";
-            string displayName = FeatureMetadata.GetDisplayName(flag.FeatureKey);
-            sb.AppendLine($"• **{displayName}** (`{flag.FeatureKey}`, {scope}): {state}");
+            string displayName = moduleRegistry.GetDisplayName(flag.FeatureKey);
+            string line = $"• **{displayName}** (`{flag.FeatureKey}`, {scope}): {state}\n";
+
+            if (sb.Length + line.Length > MaxEmbedDescriptionLength)
+            {
+                sb.AppendLine("… *(truncated)*");
+                break;
+            }
+
+            sb.Append(line);
         }
 
         await RespondAsync(ctx, BotEmbeds.Primary("🚩 Feature Flags", sb.ToString(), ctx.Guild.Name));
@@ -71,7 +78,7 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
         }
 
         string normalized = feature.Trim().ToLowerInvariant();
-        string displayName = FeatureMetadata.GetDisplayName(normalized);
+        string displayName = moduleRegistry.GetDisplayName(normalized);
         bool enabled = await featureFlagService.IsEnabledAsync(normalized, ctx.Guild.Id);
         string state = enabled ? "✅ Enabled" : "❌ Disabled";
 
@@ -94,7 +101,7 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
         }
 
         FeatureFlag saved = await featureFlagService.SetFlagAsync(feature, enabled, ctx.Guild.Id);
-        string displayName = FeatureMetadata.GetDisplayName(saved.FeatureKey);
+        string displayName = moduleRegistry.GetDisplayName(saved.FeatureKey);
         string state = saved.IsEnabled ? "✅ Enabled" : "❌ Disabled";
 
         await RespondAsync(
@@ -118,7 +125,7 @@ public sealed class FeatureFlagCommands(FeatureFlagService featureFlagService) :
         }
 
         string normalized = feature.Trim().ToLowerInvariant();
-        string displayName = FeatureMetadata.GetDisplayName(normalized);
+        string displayName = moduleRegistry.GetDisplayName(normalized);
         bool cleared = await featureFlagService.ClearOverrideAsync(normalized, ctx.Guild.Id);
 
         DiscordEmbedBuilder embed = cleared

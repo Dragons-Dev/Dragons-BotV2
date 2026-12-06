@@ -48,6 +48,36 @@ public sealed class EfSettingsRepository(IDbContextFactory<AppDbContext> context
         string value,
         CancellationToken cancellationToken = default)
     {
+        try
+        {
+            return await UpsertCoreAsync(guildId, key, value, cancellationToken);
+        }
+        catch (DbUpdateException)
+        {
+            // Retry once if a concurrent insert hit the unique (GuildId, Key) index.
+            return await UpsertCoreAsync(guildId, key, value, cancellationToken);
+        }
+    }
+
+    public async Task<bool> DeleteAsync(
+        ulong guildId,
+        SettingKey key,
+        CancellationToken cancellationToken = default)
+    {
+        await using AppDbContext db = await contextFactory.CreateDbContextAsync(cancellationToken);
+        int affected = await db.GuildSettings
+            .Where(s => s.GuildId == guildId && s.Key == key)
+            .ExecuteDeleteAsync(cancellationToken);
+
+        return affected > 0;
+    }
+
+    private async Task<GuildSetting> UpsertCoreAsync(
+        ulong guildId,
+        SettingKey key,
+        string value,
+        CancellationToken cancellationToken)
+    {
         await using AppDbContext db = await contextFactory.CreateDbContextAsync(cancellationToken);
         GuildSetting? existing = await db.GuildSettings
             .FirstOrDefaultAsync(s => s.GuildId == guildId && s.Key == key, cancellationToken);
@@ -72,24 +102,5 @@ public sealed class EfSettingsRepository(IDbContextFactory<AppDbContext> context
 
         await db.SaveChangesAsync(cancellationToken);
         return existing;
-    }
-
-    public async Task<bool> DeleteAsync(
-        ulong guildId,
-        SettingKey key,
-        CancellationToken cancellationToken = default)
-    {
-        await using AppDbContext db = await contextFactory.CreateDbContextAsync(cancellationToken);
-        GuildSetting? existing = await db.GuildSettings
-            .FirstOrDefaultAsync(s => s.GuildId == guildId && s.Key == key, cancellationToken);
-
-        if (existing is null)
-        {
-            return false;
-        }
-
-        db.GuildSettings.Remove(existing);
-        await db.SaveChangesAsync(cancellationToken);
-        return true;
     }
 }

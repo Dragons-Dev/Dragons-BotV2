@@ -1,4 +1,5 @@
 using DisCatSharp;
+using DisCatSharp.Enums;
 
 namespace DragonsDev.Bot.Host.Modules;
 
@@ -9,6 +10,8 @@ public interface IBotModule
     string DisplayName { get; }
 
     string Description { get; }
+
+    DiscordIntents RequiredIntents => default;
 
     void ConfigureServices(IServiceCollection services, IConfiguration configuration)
     {

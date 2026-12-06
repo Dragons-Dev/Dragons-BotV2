@@ -18,12 +18,17 @@ public sealed class DiscordBotHostedService(
     ApplicationEmojiCache emojiCache,
     SlashCommandErrorHandler errorHandler,
     BotModuleRegistry moduleRegistry,
-    ILogger<DiscordBotHostedService> logger) : IHostedService, IBotStatusProvider, IAsyncDisposable
+    ILogger<DiscordBotHostedService> logger) : IHostedService, IBotStatusProvider, IDiscordClientAccessor, IAsyncDisposable
 {
     private readonly DateTimeOffset _startedAt = DateTimeOffset.UtcNow;
     private readonly string _version = ResolveVersion();
     private DiscordClient? _client;
     private volatile bool _isConnected;
+    private volatile bool _disconnected;
+
+    public DiscordClient? Client => _client;
+
+    public bool IsConnected => _isConnected && _client is not null;
 
     public BotStatusSnapshot GetSnapshot()
     {
@@ -33,7 +38,7 @@ public sealed class DiscordBotHostedService(
         int pingMs = client?.Ping ?? 0;
 
         return new BotStatusSnapshot(
-            IsConnected: _isConnected && client is not null,
+            IsConnected: IsConnected,
             BotUsername: username,
             GuildCount: guildCount,
             GatewayPingMs: pingMs,
@@ -56,10 +61,11 @@ public sealed class DiscordBotHostedService(
         {
             Token = discordOptions.Token,
             TokenType = TokenType.Bot,
-            Intents = DiscordIntents.AllUnprivileged,
+            Intents = DiscordIntents.AllUnprivileged | moduleRegistry.GetRequiredIntents(),
             LoggerFactory = loggerFactory,
             ServiceProvider = serviceProvider,
             AutoReconnect = true,
+            DisableUpdateCheck = true,
         };
 
         _client = new DiscordClient(config);
@@ -87,7 +93,9 @@ public sealed class DiscordBotHostedService(
 
         _client.ClientErrored += OnClientErroredAsync;
         _client.Ready += OnReadyAsync;
+        _client.Resumed += OnResumedAsync;
         _client.SocketClosed += OnSocketClosedAsync;
+        _client.SocketErrored += OnSocketErroredAsync;
 
         moduleRegistry.ConfigureDiscord(_client, serviceProvider);
 
@@ -101,8 +109,9 @@ public sealed class DiscordBotHostedService(
     public async Task StopAsync(CancellationToken cancellationToken)
     {
         _isConnected = false;
-        if (_client is not null)
+        if (_client is not null && !_disconnected)
         {
+            _disconnected = true;
             logger.LogInformation("Disconnecting Discord client...");
             await _client.DisconnectAsync();
         }
@@ -119,13 +128,17 @@ public sealed class DiscordBotHostedService(
             return;
         }
 
-        try
+        if (!_disconnected)
         {
-            await client.DisconnectAsync();
-        }
-        catch (Exception ex)
-        {
-            logger.LogDebug(ex, "Ignoring disconnect error during DiscordClient disposal.");
+            _disconnected = true;
+            try
+            {
+                await client.DisconnectAsync();
+            }
+            catch (Exception ex)
+            {
+                logger.LogDebug(ex, "Ignoring disconnect error during DiscordClient disposal.");
+            }
         }
 
         try
@@ -154,7 +167,7 @@ public sealed class DiscordBotHostedService(
         return assembly.GetName().Version?.ToString(3) ?? "4.0.0";
     }
 
-    private async Task OnReadyAsync(DiscordClient sender, ReadyEventArgs args)
+    private Task OnReadyAsync(DiscordClient sender, ReadyEventArgs args)
     {
         _isConnected = true;
         logger.LogInformation(
@@ -168,7 +181,15 @@ public sealed class DiscordBotHostedService(
             options.Value.EmojiAssetsPath,
             "dragon_scale.png");
 
-        await emojiCache.EnsureEmojiAsync(sender, "dragon_scale", dragonScalePath);
+        _ = Task.Run(() => emojiCache.EnsureEmojiAsync(sender, "dragon_scale", dragonScalePath));
+        return Task.CompletedTask;
+    }
+
+    private Task OnResumedAsync(DiscordClient sender, ReadyEventArgs args)
+    {
+        _isConnected = true;
+        logger.LogInformation("Discord gateway session resumed.");
+        return Task.CompletedTask;
     }
 
     private Task OnSocketClosedAsync(DiscordClient sender, SocketCloseEventArgs args)
@@ -178,6 +199,12 @@ public sealed class DiscordBotHostedService(
             "Discord gateway socket closed (Code: {CloseCode}, Message: {CloseMessage}).",
             args.CloseCode,
             args.CloseMessage);
+        return Task.CompletedTask;
+    }
+
+    private Task OnSocketErroredAsync(DiscordClient sender, SocketErrorEventArgs args)
+    {
+        logger.LogError(args.Exception, "Discord gateway socket error.");
         return Task.CompletedTask;
     }
 
