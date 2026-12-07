@@ -59,6 +59,10 @@ public static class VoiceBoardBuilder
         [
             new DiscordButtonComponent(ButtonStyle.Danger, Join2CreateCustomIds.BanUserButton, "Ban User", emoji: new DiscordComponentEmoji("🚫")),
             new DiscordButtonComponent(ButtonStyle.Secondary, Join2CreateCustomIds.UnbanUserButton, "Unban User", emoji: new DiscordComponentEmoji("🔓")),
+        ]);
+
+        DiscordActionRowComponent row3 = new(
+        [
             new DiscordButtonComponent(ButtonStyle.Danger, Join2CreateCustomIds.BanRoleButton, "Ban Role", emoji: new DiscordComponentEmoji("🛡️")),
             new DiscordButtonComponent(ButtonStyle.Secondary, Join2CreateCustomIds.UnbanRoleButton, "Unban Role", emoji: new DiscordComponentEmoji("♻️")),
             new DiscordButtonComponent(ButtonStyle.Secondary, Join2CreateCustomIds.ResetButton, "Reset", emoji: new DiscordComponentEmoji("🔄")),
@@ -66,6 +70,6 @@ public static class VoiceBoardBuilder
 
         return new DiscordMessageBuilder()
             .AddEmbed(embed.Build())
-            .AddComponents(row1, row2);
+            .AddComponents(row1, row2, row3);
     }
 }

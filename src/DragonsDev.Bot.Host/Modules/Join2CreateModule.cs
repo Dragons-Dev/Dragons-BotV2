@@ -26,7 +26,6 @@ public sealed class Join2CreateModule : IBotModule
         Join2CreateHandler handler = services.GetRequiredService<Join2CreateHandler>();
         client.VoiceStateUpdated += handler.OnVoiceStateUpdatedAsync;
         client.ComponentInteractionCreated += handler.OnComponentInteractionCreatedAsync;
-        client.InteractionCreated += handler.OnInteractionCreatedAsync;
     }
 
     public void MapEndpoints(IEndpointRouteBuilder app)

@@ -2,6 +2,7 @@ using DisCatSharp;
 using DisCatSharp.Entities;
 using DisCatSharp.Enums;
 using DisCatSharp.EventArgs;
+using DisCatSharp.Exceptions;
 using DragonsDev.Bot.Core.Entities;
 using DragonsDev.Bot.Core.Enums;
 using DragonsDev.Bot.Core.Exceptions;
@@ -47,7 +48,9 @@ public sealed class Join2CreateHandler(
 
     public async Task OnComponentInteractionCreatedAsync(DiscordClient sender, ComponentInteractionCreateEventArgs args)
     {
-        string customId = args.Id;
+        string customId = !string.IsNullOrEmpty(args.Id)
+            ? args.Id
+            : args.Interaction.Data?.CustomId ?? string.Empty;
         if (!customId.StartsWith(Join2CreateCustomIds.Prefix, StringComparison.Ordinal))
         {
             return;
@@ -86,6 +89,7 @@ public sealed class Join2CreateHandler(
             return;
         }
 
+        bool deferred = false;
         try
         {
             switch (customId)
@@ -99,9 +103,6 @@ public sealed class Join2CreateHandler(
                 case Join2CreateCustomIds.BitrateButton:
                     await OpenBitrateModalAsync(args.Interaction, GetMaxBitrateKbps(args.Guild));
                     break;
-                case Join2CreateCustomIds.ClaimButton:
-                    await HandleClaimAsync(args.Interaction, member, voiceChannel, tempChannel);
-                    break;
                 case Join2CreateCustomIds.BanUserButton:
                     await PromptUserSelectAsync(args.Interaction, Join2CreateCustomIds.BanUserSelect, "Select users to ban from this voice channel.");
                     break;
@@ -114,95 +115,86 @@ public sealed class Join2CreateHandler(
                 case Join2CreateCustomIds.UnbanRoleButton:
                     await PromptRoleSelectAsync(args.Interaction, Join2CreateCustomIds.UnbanRoleSelect, "Select roles to unban from this voice channel.");
                     break;
+                case Join2CreateCustomIds.RenameModal:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
+                    await HandleRenameModalSubmitAsync(args.Interaction, voiceChannel);
+                    break;
+                case Join2CreateCustomIds.LimitModal:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
+                    await HandleLimitModalSubmitAsync(args.Interaction, voiceChannel);
+                    break;
+                case Join2CreateCustomIds.BitrateModal:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
+                    await HandleBitrateModalSubmitAsync(args.Interaction, args.Guild, voiceChannel);
+                    break;
+                case Join2CreateCustomIds.ClaimButton:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
+                    await HandleClaimAsync(args.Interaction, member, voiceChannel, tempChannel);
+                    break;
                 case Join2CreateCustomIds.ResetButton:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
                     await HandleResetPermissionsAsync(args.Interaction, args.Guild, voiceChannel, tempChannel);
                     break;
                 case Join2CreateCustomIds.BanUserSelect:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
                     await HandleUserBanToggleAsync(args.Interaction, args.Guild, voiceChannel, args.Values, banning: true);
                     break;
                 case Join2CreateCustomIds.UnbanUserSelect:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
                     await HandleUserBanToggleAsync(args.Interaction, args.Guild, voiceChannel, args.Values, banning: false);
                     break;
                 case Join2CreateCustomIds.BanRoleSelect:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
                     await HandleRoleBanToggleAsync(args.Interaction, args.Guild, voiceChannel, args.Values, banning: true);
                     break;
                 case Join2CreateCustomIds.UnbanRoleSelect:
+                    await DeferEphemeralAsync(args.Interaction);
+                    deferred = true;
                     await HandleRoleBanToggleAsync(args.Interaction, args.Guild, voiceChannel, args.Values, banning: false);
                     break;
             }
         }
         catch (DomainValidationException ex)
         {
-            await RespondEphemeralAsync(args.Interaction, BotEmbeds.Warning("Invalid Input", ex.Message));
+            await RespondEphemeralAsync(args.Interaction, BotEmbeds.Warning("Invalid Input", ex.Message), deferred);
+        }
+        catch (UnauthorizedException ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Missing Discord permissions for Join2Create component '{CustomId}' in channel {ChannelId}.",
+                customId,
+                voiceChannel.Id);
+            await RespondEphemeralAsync(
+                args.Interaction,
+                BotEmbeds.Error(
+                    "Missing Permissions",
+                    "I don't have the required Discord permissions to update this voice channel. Ensure my role has **Manage Channels**, **Manage Roles** (Manage Permissions), and **Move Members** in this category."),
+                deferred);
+        }
+        catch (NotFoundException ex)
+        {
+            logger.LogWarning(
+                ex,
+                "Interaction expired or target missing for Join2Create component '{CustomId}' in channel {ChannelId}.",
+                customId,
+                voiceChannel.Id);
         }
         catch (Exception ex)
         {
             logger.LogError(ex, "Error handling Join2Create component '{CustomId}' in channel {ChannelId}.", customId, voiceChannel.Id);
-            await RespondEphemeralAsync(args.Interaction, BotEmbeds.Error("Action Failed", "Could not update the voice channel."));
-        }
-    }
-
-    public async Task OnInteractionCreatedAsync(DiscordClient sender, InteractionCreateEventArgs args)
-    {
-        if (args.Interaction.Type != InteractionType.ModalSubmit)
-        {
-            return;
-        }
-
-        string? customId = args.Interaction.Data?.CustomId;
-        if (string.IsNullOrEmpty(customId) || !customId.StartsWith(Join2CreateCustomIds.Prefix, StringComparison.Ordinal))
-        {
-            return;
-        }
-
-        if (args.Interaction.Guild is null
-            || args.Interaction.User is not DiscordMember member
-            || args.Interaction.Channel is null)
-        {
-            return;
-        }
-
-        DiscordChannel? voiceChannel = member.VoiceState?.Channel;
-        if (voiceChannel is null || voiceChannel.Id != args.Interaction.Channel.Id)
-        {
             await RespondEphemeralAsync(
                 args.Interaction,
-                BotEmbeds.Warning("Not In Channel", "You must stay in the voice channel to apply changes."));
-            return;
-        }
-
-        TempVoiceChannel? tempChannel = await join2CreateService.GetAsync(voiceChannel.Id);
-        if (tempChannel is null || tempChannel.OwnerId != member.Id)
-        {
-            await RespondEphemeralAsync(
-                args.Interaction,
-                BotEmbeds.Warning("Not Channel Owner", "Only the channel owner can apply these changes."));
-            return;
-        }
-
-        try
-        {
-            switch (customId)
-            {
-                case Join2CreateCustomIds.RenameModal:
-                    await HandleRenameModalSubmitAsync(args.Interaction, voiceChannel);
-                    break;
-                case Join2CreateCustomIds.LimitModal:
-                    await HandleLimitModalSubmitAsync(args.Interaction, voiceChannel);
-                    break;
-                case Join2CreateCustomIds.BitrateModal:
-                    await HandleBitrateModalSubmitAsync(args.Interaction, args.Interaction.Guild, voiceChannel);
-                    break;
-            }
-        }
-        catch (DomainValidationException ex)
-        {
-            await RespondEphemeralAsync(args.Interaction, BotEmbeds.Warning("Invalid Input", ex.Message));
-        }
-        catch (Exception ex)
-        {
-            logger.LogError(ex, "Error handling Join2Create modal '{CustomId}' in channel {ChannelId}.", customId, voiceChannel.Id);
-            await RespondEphemeralAsync(args.Interaction, BotEmbeds.Error("Update Failed", "Could not apply the requested change."));
+                BotEmbeds.Error("Action Failed", "Could not update the voice channel."),
+                deferred);
         }
     }
 
@@ -411,7 +403,7 @@ public sealed class Join2CreateHandler(
         }
 
         await voiceChannel.ModifyAsync(m => m.Name = newName);
-        await RespondEphemeralAsync(interaction, BotEmbeds.Success("Channel Renamed", $"Renamed voice channel to **{newName}**."));
+        await RespondEphemeralAsync(interaction, BotEmbeds.Success("Channel Renamed", $"Renamed voice channel to **{newName}**."), deferred: true);
     }
 
     private async Task HandleLimitModalSubmitAsync(DiscordInteraction interaction, DiscordChannel voiceChannel)
@@ -425,7 +417,7 @@ public sealed class Join2CreateHandler(
         int limit = Join2CreateService.ValidateUserLimit(parsed);
         await voiceChannel.ModifyAsync(m => m.UserLimit = limit);
         string display = limit == 0 ? "unlimited" : limit.ToString();
-        await RespondEphemeralAsync(interaction, BotEmbeds.Success("User Limit Updated", $"Set user limit to **{display}**."));
+        await RespondEphemeralAsync(interaction, BotEmbeds.Success("User Limit Updated", $"Set user limit to **{display}**."), deferred: true);
     }
 
     private async Task HandleBitrateModalSubmitAsync(
@@ -442,7 +434,7 @@ public sealed class Join2CreateHandler(
 
         int kbps = Join2CreateService.ValidateBitrateKbps(parsed, maxKbps);
         await voiceChannel.ModifyAsync(m => m.Bitrate = kbps * 1000);
-        await RespondEphemeralAsync(interaction, BotEmbeds.Success("Bitrate Updated", $"Set bitrate to **{kbps} kbps**."));
+        await RespondEphemeralAsync(interaction, BotEmbeds.Success("Bitrate Updated", $"Set bitrate to **{kbps} kbps**."), deferred: true);
     }
 
     private async Task HandleClaimAsync(
@@ -453,7 +445,7 @@ public sealed class Join2CreateHandler(
     {
         if (claimant.Id == tempChannel.OwnerId)
         {
-            await RespondEphemeralAsync(interaction, BotEmbeds.Info("Already Owner", "You already own this voice channel."));
+            await RespondEphemeralAsync(interaction, BotEmbeds.Info("Already Owner", "You already own this voice channel."), deferred: true);
             return;
         }
 
@@ -462,13 +454,14 @@ public sealed class Join2CreateHandler(
         {
             await RespondEphemeralAsync(
                 interaction,
-                BotEmbeds.Warning("Owner Still Present", $"<@{tempChannel.OwnerId}> is still in this channel."));
+                BotEmbeds.Warning("Owner Still Present", $"<@{tempChannel.OwnerId}> is still in this channel."),
+                deferred: true);
             return;
         }
 
         await join2CreateService.TransferOwnershipAsync(voiceChannel.Id, claimant.Id);
         await voiceChannel.AddOverwriteAsync(claimant, allow: OwnerVoicePermissions, reason: "Join2Create ownership claimed");
-        await RespondEphemeralAsync(interaction, BotEmbeds.Success("Ownership Claimed", "You are now the owner of this voice channel."));
+        await RespondEphemeralAsync(interaction, BotEmbeds.Success("Ownership Claimed", "You are now the owner of this voice channel."), deferred: true);
     }
 
     private static Task PromptUserSelectAsync(DiscordInteraction interaction, string customId, string placeholder)
@@ -500,16 +493,36 @@ public sealed class Join2CreateHandler(
         string[] selectedIds,
         bool banning)
     {
+        string? teamRoleSetting = await settingsService.GetValueAsync(guild.Id, SettingKey.TeamRole);
+        ulong.TryParse(teamRoleSetting, out ulong teamRoleId);
+
         List<string> mentions = [];
+        List<string> skipped = [];
         foreach (string rawId in selectedIds)
         {
-            if (!ulong.TryParse(rawId, out ulong userId) || userId == interaction.User.Id)
+            if (!ulong.TryParse(rawId, out ulong userId))
             {
                 continue;
             }
 
-            if (!guild.Members.TryGetValue(userId, out DiscordMember? target))
+            if (userId == interaction.User.Id)
             {
+                skipped.Add("yourself");
+                continue;
+            }
+
+            DiscordMember? target = guild.Members.TryGetValue(userId, out DiscordMember? cached)
+                ? cached
+                : await TryGetMemberAsync(guild, userId);
+
+            if (target is null)
+            {
+                continue;
+            }
+
+            if (banning && teamRoleId > 0 && target.Roles.Any(r => r.Id == teamRoleId))
+            {
+                skipped.Add($"{target.Mention} (Team)");
                 continue;
             }
 
@@ -532,9 +545,26 @@ public sealed class Join2CreateHandler(
         string action = banning ? "Banned" : "Unbanned";
         string body = mentions.Count > 0
             ? $"{action} {string.Join(", ", mentions)}."
-            : "No eligible users were modified.";
+            : "No users were modified.";
 
-        await RespondEphemeralAsync(interaction, BotEmbeds.Success($"Users {action}", body));
+        if (skipped.Count > 0)
+        {
+            body += $"\nSkipped: {string.Join(", ", skipped)}.";
+        }
+
+        await RespondEphemeralAsync(interaction, BotEmbeds.Success($"Users {action}", body), deferred: true);
+    }
+
+    private static async Task<DiscordMember?> TryGetMemberAsync(DiscordGuild guild, ulong userId)
+    {
+        try
+        {
+            return await guild.GetMemberAsync(userId);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private async Task HandleRoleBanToggleAsync(
@@ -582,7 +612,7 @@ public sealed class Join2CreateHandler(
             ? $"{action} {string.Join(", ", mentions)}."
             : "No eligible roles were modified (the configured Team Role cannot be banned).";
 
-        await RespondEphemeralAsync(interaction, BotEmbeds.Success($"Roles {action}", body));
+        await RespondEphemeralAsync(interaction, BotEmbeds.Success($"Roles {action}", body), deferred: true);
     }
 
     private async Task HandleResetPermissionsAsync(
@@ -595,7 +625,8 @@ public sealed class Join2CreateHandler(
         {
             await RespondEphemeralAsync(
                 interaction,
-                BotEmbeds.Warning("Trigger Channel Missing", "Could not find the original Join2Create channel to reset permissions."));
+                BotEmbeds.Warning("Trigger Channel Missing", "Could not find the original Join2Create channel to reset permissions."),
+                deferred: true);
             return;
         }
 
@@ -605,7 +636,8 @@ public sealed class Join2CreateHandler(
 
         await RespondEphemeralAsync(
             interaction,
-            BotEmbeds.Success("Permissions Reset", $"Reset permissions to match {triggerChannel.Mention}."));
+            BotEmbeds.Success("Permissions Reset", $"Reset permissions to match {triggerChannel.Mention}."),
+            deferred: true);
     }
 
     private static string? ExtractModalInput(DiscordInteraction interaction, string inputCustomId)
@@ -616,12 +648,24 @@ public sealed class Join2CreateHandler(
             return null;
         }
 
-        foreach (DiscordLabelComponent label in modalComponents.OfType<DiscordLabelComponent>())
+        foreach (DiscordComponent component in modalComponents)
         {
-            if (label.Component is DiscordTextInputComponent textInput
-                && string.Equals(textInput.CustomId, inputCustomId, StringComparison.Ordinal))
+            if (component is DiscordLabelComponent label
+                && label.Component is DiscordTextInputComponent labelInput
+                && string.Equals(labelInput.CustomId, inputCustomId, StringComparison.Ordinal))
             {
-                return textInput.Value;
+                return labelInput.Value;
+            }
+
+            if (component is DiscordActionRowComponent row)
+            {
+                foreach (DiscordTextInputComponent rowInput in row.Components.OfType<DiscordTextInputComponent>())
+                {
+                    if (string.Equals(rowInput.CustomId, inputCustomId, StringComparison.Ordinal))
+                    {
+                        return rowInput.Value;
+                    }
+                }
             }
         }
 
@@ -649,8 +693,33 @@ public sealed class Join2CreateHandler(
         }
     }
 
-    private static Task RespondEphemeralAsync(DiscordInteraction interaction, DiscordEmbedBuilder embed)
+    private static Task DeferEphemeralAsync(DiscordInteraction interaction)
         => interaction.CreateResponseAsync(
-            InteractionResponseType.ChannelMessageWithSource,
-            new DiscordInteractionResponseBuilder().AddEmbed(embed.Build()).AsEphemeral());
+            InteractionResponseType.DeferredChannelMessageWithSource,
+            new DiscordInteractionResponseBuilder().AsEphemeral());
+
+    private async Task RespondEphemeralAsync(
+        DiscordInteraction interaction,
+        DiscordEmbedBuilder embed,
+        bool deferred = false)
+    {
+        try
+        {
+            if (deferred)
+            {
+                await interaction.EditOriginalResponseAsync(
+                    new DiscordWebhookBuilder().AddEmbed(embed.Build()));
+            }
+            else
+            {
+                await interaction.CreateResponseAsync(
+                    InteractionResponseType.ChannelMessageWithSource,
+                    new DiscordInteractionResponseBuilder().AddEmbed(embed.Build()).AsEphemeral());
+            }
+        }
+        catch (Exception ex) when (ex is NotFoundException or BadRequestException)
+        {
+            logger.LogDebug(ex, "Could not send Join2Create interaction response (interaction likely expired).");
+        }
+    }
 }
